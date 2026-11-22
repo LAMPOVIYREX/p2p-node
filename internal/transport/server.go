@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 
 	"github.com/LAMPOVIYREX/p2p-node/internal/identity"
 	"github.com/LAMPOVIYREX/p2p-node/internal/logging"
@@ -19,6 +20,13 @@ type Server struct {
 	maxPayload      uint32
 	expectedVersion uint8
 	identity        *identity.Identity
+
+	// Активные входящие соединения. Stop/Close обязан закрыть их, иначе
+	// «остановленный» узел продолжит отвечать по уже установленным
+	// соединениям и инъекция отказа (E5-6, E6-6) не будет корректной.
+	mu      sync.Mutex
+	conns   map[net.Conn]struct{}
+	stopped bool
 }
 
 func NewServer(
@@ -44,6 +52,7 @@ func NewServer(
 		maxPayload:      maxPayload,
 		expectedVersion: expectedVersion,
 		identity:        id,
+		conns:           make(map[net.Conn]struct{}),
 	}, nil
 }
 
@@ -59,7 +68,15 @@ func (s *Server) Serve() {
 		peer := nc.RemoteAddr().String()
 		s.logger.Debug("incoming connection, starting handshake", "peer", peer)
 
+		if !s.track(nc) {
+			// Сервер уже остановлен — не принимаем соединение.
+			_ = nc.Close()
+			return
+		}
+
 		go func(nc net.Conn) {
+			defer s.untrack(nc)
+
 			sess, peerID, err := session.ServerHandshake(nc, s.identity)
 			if err != nil {
 				s.logger.Warn("handshake failed", "peer", peer, "err", err.Error())
@@ -73,8 +90,47 @@ func (s *Server) Serve() {
 			)
 			secureConn := session.NewSecureConn(nc, sess)
 			s.handler(NewConn(secureConn, s.logger, s.maxPayload, s.expectedVersion))
+			// Обработчик завершился — закрываем raw-соединение.
+			_ = nc.Close()
 		}(nc)
 	}
 }
 
-func (s *Server) Close() error { return s.listener.Close() }
+// track добавляет соединение в активные. Возвращает false, если сервер
+// уже остановлен — новое соединение принимать нельзя.
+func (s *Server) track(nc net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return false
+	}
+	s.conns[nc] = struct{}{}
+	return true
+}
+
+// untrack убирает соединение из активных.
+func (s *Server) untrack(nc net.Conn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.conns, nc)
+}
+
+// Close останавливает accept-loop и рвёт все активные входящие соединения.
+// Это имитация гибели процесса: узел перестаёт отвечать и по существующим
+// соединениям, что корректно для сценариев инъекции отказа (E5-6, E6-6).
+func (s *Server) Close() error {
+	s.mu.Lock()
+	s.stopped = true
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.conns = make(map[net.Conn]struct{})
+	s.mu.Unlock()
+
+	err := s.listener.Close()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return err
+}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LAMPOVIYREX/p2p-node/internal/dht"
 	"github.com/LAMPOVIYREX/p2p-node/internal/identity"
 	"github.com/LAMPOVIYREX/p2p-node/internal/logging"
 	"github.com/LAMPOVIYREX/p2p-node/internal/routing"
@@ -70,6 +71,96 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met within 3s")
+}
+
+// publishSelfRecord публикует собственную NodeRecord узла в DHT.
+// Запись обязательно содержит E2EPubKey: на этапе 5 инициатор туннеля
+// читает X25519-ключ получателя именно из DHT (BuildTunnel -> GetRecord).
+func publishSelfRecord(t *testing.T, n *Node) {
+	t.Helper()
+	rec := dht.NewNodeRecord(n.Identity(), []string{n.SelfContact().Addr()}, 1, 5*time.Minute, "")
+	rec.E2EPubKey = n.E2EPublicKey()
+	if err := rec.Sign(n.Identity().Private); err != nil {
+		t.Fatalf("sign self record: %v", err)
+	}
+	if err := n.PutRecord(rec); err != nil {
+		t.Fatalf("publish self record: %v", err)
+	}
+}
+
+// startTestChain поднимает count узлов, связанных bootstrap-цепочкой
+// (node[0] <- node[1] <- ... <- node[count-1]), ждёт сходимости сети
+// и публикует self-record каждого узла с его E2EPubKey.
+// Используется в тестах этапа 5, где BuildTunnel обязан найти
+// E2E-ключ получателя через DHT.
+func startTestChain(t *testing.T, count int) []*Node {
+	t.Helper()
+	nodes := make([]*Node, 0, count)
+	for i := 0; i < count; i++ {
+		cfg := mkCfg(t)
+		if i > 0 {
+			cfg.BootstrapPeers = []string{nodes[i-1].Addr().String()}
+		}
+		n := startTestNode(t, cfg)
+		if err := n.BootstrapPeers(); err != nil {
+			t.Fatalf("bootstrap node %d: %v", i, err)
+		}
+		nodes = append(nodes, n)
+	}
+
+	// Ждём, пока таблицы маршрутизации сойдутся.
+	waitFor(t, func() bool {
+		return len(nodes[0].table.AllContacts()) >= min(count-1, 3)
+	})
+
+	// Публикуем записи после сходимости — PutRecord раскладывает запись
+	// на ближайших к ключу узлах, поэтому таблица должна быть заполнена.
+	for _, n := range nodes {
+		publishSelfRecord(t, n)
+	}
+	return nodes
+}
+
+// startTestStar поднимает count узлов по схеме «звезда»: node[0] — seed,
+// остальные присоединяются напрямую к нему. В отличие от цепочки у seed
+// гарантированно много контактов, что нужно тестам перестроения туннеля:
+// после отказа одного ретранслятора должны остаться кандидаты для нового
+// маршрута. Self-записи публикуются так же, как в startTestChain.
+func startTestStar(t *testing.T, count int) []*Node {
+	t.Helper()
+	seed := startTestNode(t, mkCfg(t))
+	nodes := []*Node{seed}
+
+	for i := 1; i < count; i++ {
+		cfg := mkCfg(t)
+		cfg.BootstrapPeers = []string{seed.Addr().String()}
+		n := startTestNode(t, cfg)
+		if err := n.BootstrapPeers(); err != nil {
+			t.Fatalf("bootstrap leaf %d: %v", i, err)
+		}
+		nodes = append(nodes, n)
+	}
+
+	waitFor(t, func() bool {
+		return len(seed.table.AllContacts()) >= count-1
+	})
+
+	for _, n := range nodes {
+		publishSelfRecord(t, n)
+	}
+	return nodes
+}
+
+// nodeByPtr ищет узел с указанным NodeID среди nodes.
+func nodeByPtr(t *testing.T, nodes []*Node, id routing.NodeID) *Node {
+	t.Helper()
+	for _, n := range nodes {
+		if n.self.NodeID == id {
+			return n
+		}
+	}
+	t.Fatalf("node %x not found in test network", id[:4])
+	return nil
 }
 
 // mkContact создаёт валидный Contact со случайной Ed25519-парой.

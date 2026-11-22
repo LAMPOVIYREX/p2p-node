@@ -106,6 +106,7 @@ func runDhtCliMode(cfg *node.Config, logger *slog.Logger, putAlias, getAlias str
 
 	if putAlias != "" {
 		rec := dht.NewNodeRecord(tmpNode.Identity(), []string{tmpNode.SelfContact().Addr()}, 1, 5*time.Minute, putAlias)
+		rec.E2EPubKey = tmpNode.E2EPublicKey()
 		if err := rec.Sign(tmpNode.Identity().Private); err != nil {
 			logger.Error("sign", "err", err)
 			os.Exit(1)

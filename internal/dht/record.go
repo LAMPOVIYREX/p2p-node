@@ -30,10 +30,11 @@ type NodeRecord struct {
 	IdentityPublicKey ed25519.PublicKey
 	Addresses         []string
 	SequenceNumber    uint64
-	IssuedAt          uint64 // Unix ms
-	ExpiresAt         uint64 // Unix ms
+	IssuedAt          uint64
+	ExpiresAt         uint64
 	Alias             string
 	Signature         []byte
+	E2EPubKey         []byte // X25519 public key для E2E-шифрования
 }
 
 // recordPayload — каноническое представление записи для подписи и хэширования.
@@ -46,6 +47,7 @@ type recordPayload struct {
 	IssuedAt          uint64   `json:"issued_at"`
 	ExpiresAt         uint64   `json:"expires_at"`
 	Alias             string   `json:"alias,omitempty"`
+	E2EPubKey         string   `json:"e2e_pubkey,omitempty"`
 }
 
 // NewNodeRecord создаёт новую запись для узла.
@@ -72,6 +74,7 @@ func (r *NodeRecord) canonicalBytes() ([]byte, error) {
 		IssuedAt:          r.IssuedAt,
 		ExpiresAt:         r.ExpiresAt,
 		Alias:             r.Alias,
+		E2EPubKey:         base64.StdEncoding.EncodeToString(r.E2EPubKey),
 	}
 	return json.Marshal(p)
 }
@@ -109,6 +112,10 @@ func (r *NodeRecord) Validate(now time.Time) error {
 	if !ed25519.Verify(r.IdentityPublicKey, data, r.Signature) {
 		return ErrInvalidSignature
 	}
+
+	if len(r.E2EPubKey) != 0 && len(r.E2EPubKey) != 32 {
+		return errors.New("bad e2e pubkey size")
+	}
 	return nil
 }
 
@@ -140,6 +147,7 @@ func (r *NodeRecord) ToWire() protocol.WireNodeRecord {
 		ExpiresAt:         r.ExpiresAt,
 		Alias:             r.Alias,
 		Signature:         base64.StdEncoding.EncodeToString(r.Signature),
+		E2EPubKey:         base64.StdEncoding.EncodeToString(r.E2EPubKey),
 	}
 }
 
@@ -157,7 +165,10 @@ func NodeRecordFromWire(w protocol.WireNodeRecord) (*NodeRecord, error) {
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return nil, fmt.Errorf("bad signature: %w", err)
 	}
-
+	e2ePub, err := base64.StdEncoding.DecodeString(w.E2EPubKey)
+	if err != nil && w.E2EPubKey != "" {
+		return nil, fmt.Errorf("bad e2e pubkey: %w", err)
+	}
 	var id identity.NodeID
 	copy(id[:], idBytes)
 
@@ -170,5 +181,6 @@ func NodeRecordFromWire(w protocol.WireNodeRecord) (*NodeRecord, error) {
 		ExpiresAt:         w.ExpiresAt,
 		Alias:             w.Alias,
 		Signature:         sig,
+		E2EPubKey:         e2ePub,
 	}, nil
 }

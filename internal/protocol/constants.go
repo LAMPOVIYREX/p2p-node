@@ -12,5 +12,13 @@ const (
 	MsgFindValueRequest  uint8 = 0x07
 	MsgFindValueResponse uint8 = 0x08
 
+	MsgTunnelBuildRequest     uint8 = 0x10
+	MsgTunnelBuildResponse    uint8 = 0x11
+	MsgTunnelData             uint8 = 0x12
+	MsgTunnelAck              uint8 = 0x13
+	MsgTunnelClose            uint8 = 0x14
+	MsgTunnelRegister         uint8 = 0x15
+	MsgTunnelRegisterResponse uint8 = 0x16
+
 	MsgError uint8 = 0x7F
 )

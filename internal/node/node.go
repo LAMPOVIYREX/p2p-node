@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/LAMPOVIYREX/p2p-node/internal/crypto"
 	"github.com/LAMPOVIYREX/p2p-node/internal/dht"
 	"github.com/LAMPOVIYREX/p2p-node/internal/identity"
 	"github.com/LAMPOVIYREX/p2p-node/internal/logging"
@@ -15,20 +16,26 @@ import (
 	"github.com/LAMPOVIYREX/p2p-node/internal/routing"
 	"github.com/LAMPOVIYREX/p2p-node/internal/rpc"
 	"github.com/LAMPOVIYREX/p2p-node/internal/transport"
+	"github.com/LAMPOVIYREX/p2p-node/internal/tunnel"
 )
 
 type Node struct {
-	cfg           *Config
-	self          *identity.Identity
-	table         *routing.Table
-	rpc           *rpc.Client
-	pool          *transport.Pool
-	server        *transport.Server
-	disp          *rpc.Dispatcher
-	logger        *slog.Logger
-	storage       *dht.Storage
-	listenPort    int
-	stopRepublish chan struct{}
+	cfg              *Config
+	self             *identity.Identity
+	table            *routing.Table
+	rpc              *rpc.Client
+	pool             *transport.Pool
+	server           *transport.Server
+	disp             *rpc.Dispatcher
+	logger           *slog.Logger
+	storage          *dht.Storage
+	listenPort       int
+	stopRepublish    chan struct{}
+	stopTunnelHealth chan struct{}
+	tunnels          *tunnel.Manager
+
+	e2ePub  []byte
+	e2ePriv []byte
 }
 
 func New(cfg *Config, logger *slog.Logger) (*Node, error) {
@@ -45,6 +52,11 @@ func New(cfg *Config, logger *slog.Logger) (*Node, error) {
 	maxPayload := uint32(cfg.MaxFramePayload)
 	version := uint8(cfg.ProtocolVersion)
 
+	e2ePub, e2ePriv, err := crypto.GenerateX25519Keypair()
+	if err != nil {
+		return nil, fmt.Errorf("generate e2e keypair: %w", err)
+	}
+
 	pool := transport.NewPool(
 		cfg.ConnectTimeout(),
 		logging.WithComponent(logger, "transport"),
@@ -54,10 +66,12 @@ func New(cfg *Config, logger *slog.Logger) (*Node, error) {
 	)
 
 	n := &Node{
-		cfg:    cfg,
-		self:   id,
-		pool:   pool,
-		logger: logger,
+		cfg:     cfg,
+		self:    id,
+		pool:    pool,
+		logger:  logger,
+		e2ePub:  e2ePub,
+		e2ePriv: e2ePriv,
 	}
 	n.rpc = rpc.NewClient(pool, logging.WithComponent(logger, "rpc"), version)
 	n.table = routing.New(
@@ -66,14 +80,21 @@ func New(cfg *Config, logger *slog.Logger) (*Node, error) {
 	)
 	n.storage = dht.NewStorage()
 	n.disp = rpc.NewDispatcher(map[uint8]rpc.HandlerFunc{
-		protocol.MsgPing:             n.HandlePing,
-		protocol.MsgFindNodeRequest:  n.HandleFindNode,
-		protocol.MsgStoreRequest:     n.HandleStore,     // NEW
-		protocol.MsgFindValueRequest: n.HandleFindValue, // NEW
+		protocol.MsgPing:               n.HandlePing,
+		protocol.MsgFindNodeRequest:    n.HandleFindNode,
+		protocol.MsgStoreRequest:       n.HandleStore,
+		protocol.MsgFindValueRequest:   n.HandleFindValue,
+		protocol.MsgTunnelBuildRequest: n.HandleTunnelBuild,
+		protocol.MsgTunnelData:         n.HandleTunnelData,
+		protocol.MsgTunnelRegister:     n.HandleTunnelRegister,
 	}, logging.WithComponent(logger, "rpc"))
+	n.tunnels = tunnel.NewManager(3, 5) // min=3, max=5 ретрансляторов
 	pool.SetOnNewConn(n.handleOutgoingConn)
 	return n, nil
 }
+
+// E2EPublicKey возвращает X25519 публичный ключ узла для E2E-шифрования.
+func (n *Node) E2EPublicKey() []byte { return n.e2ePub }
 
 // Start открывает TCP-сервер и запускает accept-loop.
 // Возвращается после того, как сервер готов принимать соединения.
@@ -105,6 +126,8 @@ func (n *Node) Start() error {
 	go srv.Serve()
 	n.stopRepublish = make(chan struct{})
 	go n.republishLoop()
+	n.stopTunnelHealth = make(chan struct{})
+	go n.tunnelHealthLoop()
 
 	return nil
 }
@@ -212,6 +235,9 @@ func (n *Node) SelfContactWire() protocol.ContactWire {
 func (n *Node) Stop() {
 	if n.stopRepublish != nil {
 		close(n.stopRepublish)
+	}
+	if n.stopTunnelHealth != nil {
+		close(n.stopTunnelHealth)
 	}
 	if n.server != nil {
 		_ = n.server.Close()

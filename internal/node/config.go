@@ -5,8 +5,8 @@ import (
 	"os"
 	"time"
 
-	"gopkg.in/yaml.v3"
 	"github.com/LAMPOVIYREX/p2p-node/internal/transport"
+	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
@@ -24,6 +24,10 @@ type Config struct {
 	ProtocolVersion  int      `yaml:"protocol_version"`
 	LogLevel         string   `yaml:"log_level"`
 	AdvertiseHost    string   `yaml:"advertise_host"`
+
+	// TunnelHealthIntervalMs — период проверки живости ретрансляторов
+	// активных туннелей (этап 5, E5-6). 0 означает значение по умолчанию.
+	TunnelHealthIntervalMs int `yaml:"tunnel_health_interval_ms"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -72,4 +76,18 @@ func (c *Config) ReadTimeout() time.Duration {
 }
 func (c *Config) PingTimeout() time.Duration {
 	return time.Duration(c.PingTimeoutMs) * time.Millisecond
+}
+
+// TunnelDataTimeout — тайм-аут RPC для туннельных сообщений. Туннельная
+// доставка идёт через несколько хопов, поэтому берём ReadTimeout с запасом.
+func (c *Config) TunnelDataTimeout() time.Duration {
+	return time.Duration(c.ReadTimeoutMs) * time.Millisecond
+}
+
+// TunnelHealthInterval — период проверки живости ретрансляторов (E5-6).
+func (c *Config) TunnelHealthInterval() time.Duration {
+	if c.TunnelHealthIntervalMs <= 0 {
+		return 2 * time.Second
+	}
+	return time.Duration(c.TunnelHealthIntervalMs) * time.Millisecond
 }

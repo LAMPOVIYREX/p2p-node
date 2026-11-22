@@ -44,6 +44,7 @@ type WireNodeRecord struct {
 	ExpiresAt         uint64   `json:"expires_at"`
 	Alias             string   `json:"alias,omitempty"`
 	Signature         string   `json:"signature"`
+	E2EPubKey         string   `json:"e2e_pubkey,omitempty"`
 }
 
 type StoreRequestPayload struct {
