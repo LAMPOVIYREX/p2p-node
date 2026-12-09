@@ -1,126 +1,171 @@
-# Руководство по запуску оверлейной сети
+# Руководство пользователя
 
-## Приёмочная серия
+Все команды выполняются из корня репозитория, где находится `go.mod`.
 
-Нужны Linux, Go 1.26, Python 3.9 или новее и свободные TCP-порты 9101–9121 на localhost. Для графиков нужен Matplotlib. Команды выполняются из корня репозитория.
+- **Первый запуск** — [один прогон на 21 узле](#1-быстрый-запуск).
+- **Показать восстановление после отказа** — [открыть HTML по готовым журналам](#2-разбор-отказа-в-браузере).
+- **Повторить измерения** — [четыре схемы bootstrap](#3-полная-локальная-серия) или [изолированный стенд с netem](#4-захват-трафика-ip-фильтрация-и-netem).
+- **Поуправлять узлом вручную** — [команды отдельных операций](#5-ручное-управление-узлами).
+
+## 1. Быстрый запуск
+
+Нужны Linux, Go 1.26, Python 3.9 или новее и свободные TCP-порты 9101–9121 на localhost. Python нужен для оркестратора. Matplotlib понадобится только для построения графиков.
+
+Соберите узел и запустите один сценарий `star`:
 
 ```bash
 mkdir -p bin results
 go build -o bin/node ./cmd/node
+RUN="results/demo-$(date +%Y%m%d-%H%M%S)"
+python3 scripts/experiment.py "$RUN" --topologies star --repeats 1
+```
+
+Оркестратор запустит 21 процесс, проверит поиск и доставку, остановит выбранные узлы и проверит восстановление. В конце он напечатает сводку и завершит свои процессы. Проверьте результат:
+
+```bash
+cat "$RUN/star-01/summary.json"
+```
+
+В успешном прогоне `multihop_success` равно 30, `replicas` равно 3, `candidate_failure` и `tunnel_recovered` имеют значение `true`. Поле `verified_files` должно равняться 2. Код возврата 0 означает, что сценарий прошёл. При коде 1 данные сохраняются для разбора. Начните со `summary.json` и `logs/` внутри прогона.
+
+### Где искать результаты
+
+| Файл | Что в нём |
+|---|---|
+| `summary.json` | Итоговые проверки |
+| `events.jsonl` | Lookup, отключения, отправки и восстановление. По одному событию на строку |
+| `tables.json`, `buckets.json` | Снимки таблиц маршрутизации и заполнение корзин |
+| `manifest.json` | Версия стенда, параметры и SHA-256 бинарника |
+| `traffic.json` | Объём трафика на уровне защищённых записей и AKE |
+| `configs/`, `logs/` | Конфигурации и журналы отдельных узлов |
+| `state/` | Локальные ключи и принятые файлы. Публикуйте результаты без этой папки |
+
+Для каждого повторного запуска используйте новое имя каталога. Если запуск завершается ошибкой адреса, проверьте, не заняты ли порты 9101–9121 другим процессом.
+
+## 2. Разбор отказа в браузере
+
+Для просмотра готового прогона нужны только Python и браузер. Если локального прогона нет, команды извлекут его из архива финальной серии.
+
+```bash
+mkdir -p results
+CASE=results/coursework-v5/network/full/unrestricted/star-01
+if [ ! -f "$CASE/events.jsonl" ]; then
+  EXPORT=$(mktemp -d -p results incident-data.XXXXXX)
+  tar -xzf docs/experiments/final/raw.tar.gz -C "$EXPORT" network/full/unrestricted/star-01
+  CASE="$EXPORT/network/full/unrestricted/star-01"
+fi
+OUT="results/incident-replay/check-$(date +%Y%m%d-%H%M%S).html"
+python3 scripts/replay_incident.py "$CASE" "$OUT" \
+  --pcap docs/experiments/final/control.pcap
+xdg-open "$OUT"
+```
+
+Отчёт показывает старый и новый маршруты, момент остановки, переход в `DEGRADED`, автоматический выбор пути и прикладной ACK. Под каждой меткой можно раскрыть исходные записи. Если нужной записи нет, соответствующий интервал останется пустым. Ссылка на pcap предназначена для просмотра TCP-обмена в Wireshark.
+
+Для быстрой проверки в терминале:
+
+```bash
+grep -Eo '1129\.818 мс|31\.164 мс|1163\.347 мс|Выбор подтверждён журналом узла' "$OUT"
+grep -nE '"fault": "relay"|"event": "(failure_detected|route_switched|recovery)"' \
+  "$CASE/events.jsonl"
+```
+
+Эти три числа относятся к сохранённому контрольному отказу. Для собственного прогона передайте `"$RUN/star-01"` первым аргументом, выберите новое имя HTML и опустите `--pcap`, если захват для этого запуска не делался. Если в журнале несколько отказов ретранслятора, `--incident 2` выберет второй.
+
+## 3. Полная локальная серия
+
+После сборки из раздела 1 выполните тесты и запустите четыре bootstrap-схемы по пять раз:
+
+```bash
 go test -race -count=1 ./...
 go vet ./...
 RUN="results/acceptance-$(date +%Y%m%d-%H%M%S)"
 python3 scripts/experiment.py "$RUN"
-MPLCONFIGDIR="$PWD/results/matplotlib" python3 scripts/summarize_coursework.py "$RUN/report" "$RUN"
+MPLCONFIGDIR="$PWD/results/matplotlib" python3 scripts/summarize_coursework.py \
+  "$RUN/report" "$RUN"
 ```
 
-Код возврата 0 означает, что автоматические критерии сценария выполнены во всех запусках. Сценарий останавливает только созданные им процессы. Каталог нового эксперимента должен отсутствовать до запуска. В нём сохраняются:
-
-- `manifest.json` с параметрами, идентификатором исходного дерева и SHA-256 бинарника.
-- `events.jsonl` с запросами, ответами, таймингами и моментами отказов.
-- `tables.json`, `buckets.json` и `summary.json` со снимками, заполнением корзин и результатом проверок.
-- `configs/`, `logs/` и `state/` с конфигурациями, журналами и локальным состоянием. В `state/` находятся секретные ключи и полученные файлы. Публикуются только артефакты без каталога состояния.
-
-Для короткого прогона можно задать `--topologies star --repeats 1`. Для сравнения стратегий на тех же идентичностях:
+CSV и SVG появятся в `"$RUN/report"`. Для сравнения рейтингового и случайного выбора на тех же идентичностях используйте `RUN` из только что завершённой серии:
 
 ```bash
 COMPARE="results/random-$(date +%Y%m%d-%H%M%S)"
-python3 scripts/experiment.py "$COMPARE" --topologies star --relay-selection random --identity-source "$RUN"
-MPLCONFIGDIR="$PWD/results/matplotlib" python3 scripts/summarize_coursework.py "$RUN/comparison" "$RUN" "$COMPARE"
+python3 scripts/experiment.py "$COMPARE" --topologies star \
+  --relay-selection random --identity-source "$RUN"
+MPLCONFIGDIR="$PWD/results/matplotlib" python3 scripts/summarize_coursework.py \
+  "$RUN/comparison" "$RUN" "$COMPARE"
 ```
 
-## Управление отдельным узлом
+Готовые измерения и команды пересчёта из архива доступны в [паспорте финальной серии](experiments/final/README.md).
 
-Стандартный режим запускает демон и пишет журнал в stderr. В режиме `--experiment-stdio` узел также принимает по одному JSON-запросу на строку из stdin и выдаёт ответ в stdout. Первый ответ содержит снимок таблицы и собственный `self_id`. Закрытие stdin останавливает узел. Этот режим предназначен для локального управления дочерним процессом. Он не открывает дополнительный сетевой интерфейс управления.
+## 4. Захват трафика, IP-фильтрация и netem
+
+Нужны `unshare`, `nsenter`, `ip`, `nft`, `tc`, `ping` и `tcpdump`. Проверьте, что система разрешает создавать отдельные пространства имён:
 
 ```bash
-bash scripts/gen_configs.sh star results/manual
-./bin/node --config results/manual/configs/node-01.yaml --experiment-stdio
+unshare -Urn true
 ```
 
-Поднимите остальные процессы в отдельном терминале с их конфигурациями, начиная с узла 02. Первой строкой выводится полный NodeID. Для отправки получатель сначала публикует свою запись командой `{"operation":"put"}`. У отправителя укажите этот NodeID в поле `target`.
+Если команда возвращает `Operation not permitted`, для этого сценария нужен хост или уже подготовленная изолированная среда с нужными правами. Для захвата нужен `CAP_NET_RAW`, для виртуальной сети, nftables и netem — `CAP_NET_ADMIN` внутри выделенного namespace. Локальный прогон и HTML-разбор можно выполнить отдельно.
 
-| Операция | Поля | Результат |
+Для одного прогона каждого условия, проверки двух IP-пар и записи pcap:
+
+```bash
+ISO="results/isolated-$(date +%Y%m%d-%H%M%S)"
+unshare -Urn bash scripts/isolated_experiment.sh "$ISO" bin/node
+cat "$ISO/capture-summary.json"
+```
+
+Скрипт создаёт две группы узлов с виртуальным мостом в отдельном сетевом пространстве и очищает свои ресурсы при выходе. `capture-summary.json` содержит число пакетов и результат проверки контрольного сообщения. Для успешного контроля ожидаются `receiver_confirmed=true` и `marker_visible=false`. В `allowed.txt` и `denied.txt` записаны проверки разрешённой и запрещённой IP-пар. Коды подпрогонов сохраняются в `*.exit`, сводки — в соответствующих каталогах.
+
+Для сравнения четырёх режимов по пять повторов сначала подготовьте пять наборов идентичностей `star`. Если `results/coursework-delivery/` уже содержит их, этот шаг можно пропустить:
+
+```bash
+python3 scripts/experiment.py results/coursework-delivery --topologies star --repeats 5
+```
+
+Затем запустите базовый режим, только задержку 5 мс, только потери 0,5% и сочетание обоих факторов. Режим `full` добавляет проверку pcap и IP-фильтрации:
+
+```bash
+NETEM="results/netem-$(date +%Y%m%d-%H%M%S)"
+unshare -Urn bash scripts/run_netem_series.sh "$NETEM" bin/node baseline delay loss combined full
+cat "$NETEM"/*.status
+MPLCONFIGDIR="$PWD/results/matplotlib" python3 scripts/summarize_netem.py "$NETEM/report" "$NETEM"
+```
+
+Каждое число в `*.status` — код отдельного режима. Если есть ненулевой код, откройте соответствующие `summary.json` и журналы. CSV содержат объём выборки, минимум, максимум, медиану, среднее и выборочное стандартное отклонение. p95 рассчитывается для выборок от 20 наблюдений.
+
+В `traffic.json` исходящие передачи учитываются по переходам вместе с заголовками и обрамлением AEAD. `TUNNEL_DATA` относится к данным, остальные записи — к служебному трафику. AKE посчитан отдельно. Pcap отражает TCP payload на интерфейсе `cw0`, включая видимые на нём повторные TCP-передачи.
+
+## 5. Ручное управление узлами
+
+Для обычного демона достаточно `--config`. Если добавить `--experiment-stdio`, узел принимает по одной JSON-команде на строку через stdin и возвращает JSON в stdout. Диагностика идёт в stderr. Первым ответом приходит таблица с собственным полем `self_id`. Закрытие stdin, например через **Ctrl+D**, завершает узел.
+
+```bash
+MANUAL="results/manual-$(date +%Y%m%d-%H%M%S)"
+bash scripts/gen_configs.sh star "$MANUAL"
+printf 'Каталог конфигураций: %s/configs\n' "$MANUAL"
+./bin/node --config "$MANUAL/configs/node-01.yaml" --experiment-stdio
+```
+
+Для остальных узлов откройте отдельные терминалы в корне проекта и подставьте показанный путь к конфигурации и нужный номер узла. Сценарий на 21 узле запускается автоматически командой из раздела 1. Ручной режим подходит, чтобы повторить конкретную операцию.
+
+На узле-получателе введите `{"operation":"put"}`, чтобы опубликовать DHT-запись по NodeID. Для отправки подставьте этот `self_id` вместо `NODE_ID` в запросе на узле-отправителе:
+
+```json
+{"operation":"send","target":"NODE_ID","message":"Привет"}
+```
+
+| Операция | Поля | Что вернёт |
 |---|---|---|
-| `table` | — | Снимок таблицы |
+| `table` | — | Снимок таблицы маршрутизации |
 | `lookup` | `target` | Ответ цели, RPC, итерации и ответившие узлы |
 | `put`, `get` | `alias` | Запись DHT. Пустой псевдоним у `put` публикует запись по NodeID |
-| `build`, `routes` | `target` | Построение и просмотр активных маршрутов |
-| `send` | `target`, `message` | ID сообщения, маршрут и время до ACK |
+| `build`, `routes` | `target` | Результат построения и список активных маршрутов |
+| `send` | `target`, `message` | ID сообщения, туннель и время до ACK |
 | `file` | `target`, `path` | ID передачи, размер и время до финального ACK |
-| `incoming`, `profiles` | — | История и статистика ретрансляторов |
+| `incoming`, `profiles` | — | История приёма и статистика ретрансляторов |
 
-Полученный файл появляется в `received/` каталога состояния получателя. Имя на диске состоит из UUID передачи и исходного имени. Максимальный размер файла 8 МиБ.
-
-## Захват трафика и задержки в изолированном стенде
-
-Для захвата требуются `CAP_NET_RAW` и, если интерфейс открывается с дополнительными привилегиями, `CAP_NET_ADMIN`. Для изменения qdisc и правил nftables требуется `CAP_NET_ADMIN` в отдельном сетевом пространстве. На машине, где разрешены непривилегированные пользовательские пространства имён, из корня проекта можно выполнить:
-
-```bash
-unshare --user --map-root-user --net bash
-ip link set lo up
-mkdir -p results/underlay
-tcpdump -i lo -nn -s 0 -w results/underlay/control.pcap 'tcp portrange 9101-9121' &
-CAPTURE_PID=$!
-python3 scripts/experiment.py results/underlay/baseline --topologies star
-kill -INT "$CAPTURE_PID"
-wait "$CAPTURE_PID"
-tc qdisc add dev lo root netem delay 10ms loss 1%
-python3 scripts/experiment.py results/underlay/netem --topologies star --identity-source results/underlay/baseline
-tc qdisc del dev lo root
-```
-
-Команды `ip` и `tc` относятся к изолированному namespace. Для эксперимента с ограниченной IP-достижимостью нужен отдельный запуск с правилами фильтрации и сохранённой проверкой разрешённых и запрещённых TCP-пар. Loopback-сценарий выше даёт контролируемую деградацию задержки и потерь. В текущей песочнице `unshare --user --map-root-user --net true` и открытие сырого пакетного сокета вернули `Operation not permitted`. Если эта ошибка повторяется на целевой машине, администратор должен предоставить отдельный namespace с указанными полномочиями либо подготовить изолированный стенд сам.
-
-В отдельном повторе внутри того же изолированного namespace можно ограничить входящие соединения к узлу 21. Это отдельное условие эксперимента, поэтому сначала удалите qdisc с netem. Зафиксируйте отказы TCP-пар и сравните доли успешных поисков по тем же контрольным целям.
-
-```bash
-nft add table inet coursework
-nft 'add chain inet coursework output { type filter hook output priority 0; policy accept; }'
-nft add rule inet coursework output ip daddr 127.0.0.1 tcp dport 9121 counter reject with tcp reset
-python3 scripts/experiment.py results/underlay/limited --topologies star --identity-source results/underlay/baseline &
-RUN_PID=$!
-# Пока стенд активен, тесты достижимости должны дать разные результаты.
-nc -vz -w 1 127.0.0.1 9101
-nc -vz -w 1 127.0.0.1 9121
-wait "$RUN_PID"
-nft list table inet coursework > results/underlay/limited-nft.txt
-nft delete table inet coursework
-```
-
-Завершение ограниченного прогона с кодом 1 сохраняет эксперимент как
-не прошедший исходный критерий. Для захваченного pcap проверьте, что
-контрольная строка из события `send` отсутствует в содержимом пакетов.
-Например, `LC_ALL=C grep -aF 'warm-1-13' results/underlay/control.pcap`
-должен завершиться с кодом 1 при наличии соответствующего подтверждения
-доставки в журнале.
-
-## Воспроизводимый стенд с двумя namespaces
-
-Этот сценарий заменяет ручной эксперимент выше при доступности
-непривилегированных пользовательских namespaces. Ему нужны
-`unshare`, `nsenter`, `ip`, `nft`, `tc`, `ping` и `tcpdump`.
-Запустите из корня проекта:
-
-```bash
-mkdir -p results
-go build -o bin/node ./cmd/node
-unshare -Urn bash scripts/isolated_experiment.sh \
-  "results/isolated-$(date +%Y%m%d-%H%M%S)" bin/node
-```
-
-Скрипт создаёт две группы узлов, veth и мост внутри нового namespace.
-В каталоге результатов остаются pcap, подтверждение доступной и
-недоступной пары, счётчики nft и qdisc и код каждого подпрогона.
-При коде 1 изучите `summary.json`: данные такого прогона сохраняются.
-Скрипт очищает мост и дочерние пространства при выходе. `tcpdump -Z root`
-использует отображённый UID внутри нового пользовательского пространства.
-
-`traffic.json` относится к уровню успешно отправленных защищённых
-записей. Подсчитаны байты кадров на каждом переходе, включая
-56 байт совокупного обрамления. `TUNNEL_DATA` учитывается как трафик
-данных, остальные типы — как служебные. Захват показывает объём TCP payload
-на интерфейсе `cw0`, вместе с повторными TCP-передачами, видимыми на нём.
+Полученный файл находится в `received/` внутри каталога состояния получателя. Имя включает UUID передачи и исходное имя. Размер по умолчанию ограничен 8 МиБ.
 
 ## Параметры полного профиля
 
@@ -146,22 +191,3 @@ TTL записи, а hop-limit больше максимального числ�
 Вывод `traffic.json` включает фактические байты AKE, внутренние
 заголовки и обрамление защищённых записей. TCP/IP и повторные передачи
 TCP измеряются отдельно, если это позволяет выбранный захват.
-
-## Четыре серии netem
-
-Соберите бинарник в проекте. Укажите новый каталог результатов.
-
-```bash
-go build -buildvcs=false -o bin/node ./cmd/node
-unshare -Urn bash scripts/run_netem_series.sh results/netem-final bin/node baseline delay loss combined full
-python3 scripts/summarize_netem.py results/netem-final-report results/netem-final
-```
-
-Каждый из четырёх режимов выполняет пять запусков с отдельным сетевым
-пространством на режим. Для точного парного сопоставления режимы
-используют одни и те же ранее созданные идентичности из
-`results/coursework-delivery/`. Если этого каталога нет, сначала
-проведите основной запуск по командам в начале руководства, указав
-`results/coursework-delivery` как его новый каталог. Локальные ключи
-из мер безопасности находятся только в `state/` каждого прогона.
-Режим `full` дополнительно сохраняет pcap и проверяет две IP-пары.
