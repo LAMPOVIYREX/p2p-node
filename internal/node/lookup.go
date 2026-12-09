@@ -14,14 +14,19 @@ import (
 )
 
 type LookupResult struct {
-	LookupID   string
-	Target     routing.NodeID
-	Closest    []*routing.Contact
-	RPCs       int
-	Iterations int
-	Timeouts   []routing.NodeID
-	Duration   time.Duration
-	Success    bool
+	LookupID            string
+	Target              routing.NodeID
+	Closest             []*routing.Contact
+	RPCs                int
+	Iterations          int
+	Timeouts            []routing.NodeID
+	Duration            time.Duration
+	Success             bool
+	TargetFound         bool
+	TableSizeBefore     int
+	TargetInTableBefore bool
+	Responders          []routing.NodeID
+	ResponsiveClosest   []*routing.Contact
 }
 
 func (n *Node) LookupNode(target routing.NodeID) *LookupResult {
@@ -32,7 +37,12 @@ func (n *Node) LookupNode(target routing.NodeID) *LookupResult {
 
 	res := &LookupResult{LookupID: lid, Target: target}
 
-	candidates := n.table.FindClosest(target, n.cfg.KBucketSize)
+	candidates := n.table.FindClosest(target, 0)
+	res.TableSizeBefore = len(candidates)
+	res.TargetInTableBefore = containsID(candidates, target)
+	if len(candidates) > n.cfg.KBucketSize {
+		candidates = candidates[:n.cfg.KBucketSize:n.cfg.KBucketSize]
+	}
 	queried := map[routing.NodeID]bool{}    // кому отправили запрос
 	successful := map[routing.NodeID]bool{} // кто успешно ответил
 
@@ -93,6 +103,7 @@ func (n *Node) LookupNode(target routing.NodeID) *LookupResult {
 			}
 
 			successful[r.c.NodeID] = true
+			res.Responders = append(res.Responders, r.c.NodeID)
 
 			newCount := 0
 			for _, nc := range r.contacts {
@@ -120,19 +131,22 @@ func (n *Node) LookupNode(target routing.NodeID) *LookupResult {
 			routing.Xor(candidates[j].NodeID, target),
 		) < 0
 	})
+	for _, c := range candidates {
+		if successful[c.NodeID] {
+			res.ResponsiveClosest = append(res.ResponsiveClosest, c)
+		}
+		if len(res.ResponsiveClosest) == n.cfg.KBucketSize {
+			break
+		}
+	}
 	if len(candidates) > n.cfg.KBucketSize {
 		candidates = candidates[:n.cfg.KBucketSize]
 	}
 	res.Closest = candidates
 	res.Duration = time.Since(start)
 
-	res.Success = false
-	for _, c := range candidates {
-		if c.NodeID == target {
-			res.Success = true
-			break
-		}
-	}
+	res.TargetFound = containsID(candidates, target)
+	res.Success = successful[target]
 
 	closestIDs := make([]string, len(candidates))
 	for i, c := range candidates {
@@ -198,7 +212,7 @@ func (n *Node) findNodeRPC(c *routing.Contact, target routing.NodeID) ([]*routin
 		Sender:       n.SelfContactWire(),
 		TargetNodeID: hex.EncodeToString(target[:]),
 	}
-	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgFindNodeRequest, req, n.cfg.ReadTimeout())
+	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgFindNodeRequest, req, n.cfg.ReadTimeout(), c.NodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -212,6 +226,11 @@ func (n *Node) findNodeRPC(c *routing.Contact, target routing.NodeID) ([]*routin
 
 	if p.TargetNodeID != hex.EncodeToString(target[:]) {
 		return nil, errors.New("target_node_id mismatch in response")
+	}
+
+	responder, err := contactFromWire(p.Responder)
+	if err != nil || responder.NodeID != c.NodeID {
+		return nil, errors.New("unexpected FIND_NODE responder")
 	}
 
 	out := make([]*routing.Contact, 0, len(p.Contacts))

@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -92,8 +94,21 @@ func (r *NodeRecord) Sign(priv ed25519.PrivateKey) error {
 // Validate проверяет запись перед сохранением или использованием.
 // now передаётся для удобства тестирования (проверка TTL).
 func (r *NodeRecord) Validate(now time.Time) error {
-	if len(r.Addresses) == 0 {
+	if len(r.Addresses) == 0 || len(r.Addresses) > 16 {
 		return ErrBadAddress
+	}
+	for _, address := range r.Addresses {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || host == "" || len(host) > 253 || strings.ContainsAny(host, " /\\\t\r\n") {
+			return ErrBadAddress
+		}
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return ErrBadAddress
+		}
+	}
+	if len(r.Alias) > 256 || len(r.Signature) != ed25519.SignatureSize ||
+		len(r.IdentityPublicKey) != ed25519.PublicKeySize {
+		return ErrInvalidSignature
 	}
 	if r.ExpiresAt <= r.IssuedAt {
 		return ErrBadTimeRange

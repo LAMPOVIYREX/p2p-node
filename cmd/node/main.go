@@ -30,6 +30,7 @@ func main() {
 	waitMs := flag.Int("wait-ms", 3000, "ms to wait for bootstrap convergence before lookup")
 	putAlias := flag.String("put", "", "publish NodeRecord with alias and exit")
 	getAlias := flag.String("get", "", "lookup NodeRecord by alias and exit")
+	experiment := flag.Bool("experiment-stdio", false, "run local experiment control over stdin/stdout")
 	flag.Parse()
 
 	if *dumpAll {
@@ -64,6 +65,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *experiment {
+		if err := runExperiment(n); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *lookupHex != "" {
 		if err := runLookupMode(ctx, n, *lookupHex, *waitMs); err != nil {
@@ -105,7 +113,7 @@ func runDhtCliMode(cfg *node.Config, logger *slog.Logger, putAlias, getAlias str
 	time.Sleep(2 * time.Second)
 
 	if putAlias != "" {
-		rec := dht.NewNodeRecord(tmpNode.Identity(), []string{tmpNode.SelfContact().Addr()}, 1, 5*time.Minute, putAlias)
+		rec := dht.NewNodeRecord(tmpNode.Identity(), []string{tmpNode.SelfContact().Addr()}, 1, tmpNode.RecordTTL(), putAlias)
 		rec.E2EPubKey = tmpNode.E2EPublicKey()
 		if err := rec.Sign(tmpNode.Identity().Private); err != nil {
 			logger.Error("sign", "err", err)
@@ -139,10 +147,11 @@ type lookupReport struct {
 	LookupID      string   `json:"lookup_id"`
 	InitiatorID   string   `json:"initiator_id"`
 	TargetHex     string   `json:"target_hex"`
-	Success       bool     `json:"success"`      // цель найдена в closest
-	TargetFound   bool     `json:"target_found"` // явный дубль для читаемости (== Success)
+	Success       bool     `json:"success"`      // цель ответила на FIND_NODE
+	TargetFound   bool     `json:"target_found"` // контакт цели найден в closest
 	RPCs          int      `json:"rpcs"`
 	Iterations    int      `json:"iterations"`
+	Responders    []string `json:"responders_hex"`
 	Timeouts      []string `json:"timeouts_hex"`
 	DurationMs    int64    `json:"duration_ms"`
 	ClosestHex    []string `json:"closest_hex"`
@@ -177,31 +186,27 @@ func runLookupMode(ctx context.Context, n *node.Node, targetHex string, waitMs i
 		}
 	}
 
-	inTableBefore := false
-	for _, c := range n.TableSnapshot() {
-		if c.NodeID == target {
-			inTableBefore = true
-			break
-		}
-	}
+	return json.NewEncoder(os.Stdout).Encode(measureLookup(n, target))
+}
 
-	before := len(n.TableSnapshot())
-
+func measureLookup(n *node.Node, target routing.NodeID) lookupReport {
 	res := n.LookupNode(target)
-
 	report := lookupReport{
 		LookupID:      res.LookupID,
 		InitiatorID:   n.ShortID(),
-		TargetHex:     targetHex,
+		TargetHex:     hex.EncodeToString(target[:]),
 		Success:       res.Success,
-		TargetFound:   res.Success,
+		TargetFound:   res.TargetFound,
 		RPCs:          res.RPCs,
 		Iterations:    res.Iterations,
 		DurationMs:    res.Duration.Milliseconds(),
-		TableBefore:   before,
+		TableBefore:   res.TableSizeBefore,
 		TableAfter:    len(n.TableSnapshot()),
-		InTableBefore: inTableBefore,
+		InTableBefore: res.TargetInTableBefore,
 		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+	}
+	for _, id := range res.Responders {
+		report.Responders = append(report.Responders, hex.EncodeToString(id[:]))
 	}
 	for _, id := range res.Timeouts {
 		report.Timeouts = append(report.Timeouts, hex.EncodeToString(id[:]))
@@ -210,12 +215,7 @@ func runLookupMode(ctx context.Context, n *node.Node, targetHex string, waitMs i
 		report.ClosestHex = append(report.ClosestHex, hex.EncodeToString(c.NodeID[:]))
 	}
 
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(report); err != nil {
-		return err
-	}
-	return nil
+	return report
 }
 
 func parseHexNodeID(s string) (routing.NodeID, error) {

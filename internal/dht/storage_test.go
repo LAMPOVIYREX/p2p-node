@@ -71,3 +71,29 @@ func TestStorageExpiry(t *testing.T) {
 		t.Fatal("expired record still returned")
 	}
 }
+
+func TestStorageRejectsConflictingSequence(t *testing.T) {
+	s := NewStorage()
+	defer s.Close()
+
+	id := mkTestIdentity(t)
+	record := NewNodeRecord(id, []string{"127.0.0.1:9101"}, 1, time.Minute, "probe")
+	if err := record.Sign(id.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(record); err != nil {
+		t.Fatal(err)
+	}
+	conflict := *record
+	conflict.ExpiresAt++
+	if err := conflict.Sign(id.Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Put(&conflict); err == nil {
+		t.Fatal("conflicting record with equal sequence was accepted")
+	}
+	saved, ok := s.Get(record.DHTKey())
+	if !ok || saved.ExpiresAt != record.ExpiresAt || saved.Validate(time.Now()) != nil {
+		t.Fatal("stored signature or expiry changed")
+	}
+}

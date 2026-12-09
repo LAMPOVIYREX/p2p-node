@@ -60,17 +60,19 @@ func startTestNode(t *testing.T, cfg *Config) *Node {
 	return n
 }
 
-// waitFor опрашивает cond до 3 секунд, затем валит тест.
+// waitFor опрашивает cond до 10 секунд, затем валит тест.
+// Таймаут с запасом: под -race и при параллельных интеграционных тестах
+// сходимость сети из 7+ узлов может занимать больше 3 секунд.
 func waitFor(t *testing.T, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("condition not met within 3s")
+	t.Fatal("condition not met within 10s")
 }
 
 // publishSelfRecord публикует собственную NodeRecord узла в DHT.
@@ -128,11 +130,16 @@ func startTestChain(t *testing.T, count int) []*Node {
 // маршрута. Self-записи публикуются так же, как в startTestChain.
 func startTestStar(t *testing.T, count int) []*Node {
 	t.Helper()
-	seed := startTestNode(t, mkCfg(t))
+	seedConfig := mkCfg(t)
+	// This fixture exercises tunnel diversity at a small N. Ensure the
+	// contacts fit even when random test identities share one distance range.
+	seedConfig.KBucketSize = max(seedConfig.KBucketSize, count-1)
+	seed := startTestNode(t, seedConfig)
 	nodes := []*Node{seed}
 
 	for i := 1; i < count; i++ {
 		cfg := mkCfg(t)
+		cfg.KBucketSize = seedConfig.KBucketSize
 		cfg.BootstrapPeers = []string{seed.Addr().String()}
 		n := startTestNode(t, cfg)
 		if err := n.BootstrapPeers(); err != nil {

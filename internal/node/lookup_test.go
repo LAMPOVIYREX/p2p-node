@@ -49,7 +49,7 @@ func TestT2_13_MultiHopLookup(t *testing.T) {
 
 	res := a.LookupNode(d.self.NodeID)
 
-	// Строгая проверка: success == true только если цель в closest.
+	// Успешный lookup требует ответа от цели.
 	if !res.Success {
 		t.Fatalf("lookup failed: success=false rpc=%d iter=%d closest=%d",
 			res.RPCs, res.Iterations, len(res.Closest))
@@ -115,7 +115,7 @@ func TestT2_14_BootstrapDown(t *testing.T) {
 	// Lookup C после того, как seed отключён.
 	res := b.LookupNode(c.self.NodeID)
 
-	// Строгая проверка: success == true только если цель в closest.
+	// Успешный lookup требует ответа от цели.
 	if !res.Success {
 		t.Fatalf("lookup after bootstrap down failed: success=false rpc=%d iter=%d closest=%d",
 			res.RPCs, res.Iterations, len(res.Closest))

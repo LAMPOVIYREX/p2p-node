@@ -1,8 +1,10 @@
 package dht
 
 import (
+	"bytes"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,17 +38,21 @@ func (s *Storage) Put(rec *NodeRecord) error {
 	defer s.mu.Unlock()
 
 	if existing, ok := s.records[key]; ok {
+		if rec.NodeID != existing.NodeID {
+			return fmt.Errorf("record owner conflict")
+		}
 		if rec.SequenceNumber < existing.SequenceNumber {
 			return fmt.Errorf("rollback rejected: seq %d < existing %d", rec.SequenceNumber, existing.SequenceNumber)
 		}
 		if rec.SequenceNumber == existing.SequenceNumber {
-			// Дубликат (например, повторный STORE) — просто обновляем expire
-			existing.ExpiresAt = rec.ExpiresAt
+			if !bytes.Equal(rec.Signature, existing.Signature) {
+				return fmt.Errorf("different records at sequence %d", rec.SequenceNumber)
+			}
 			return nil
 		}
 	}
 
-	s.records[key] = rec
+	s.records[key] = cloneRecord(rec)
 	return nil
 }
 
@@ -56,18 +62,21 @@ func (s *Storage) Get(key [32]byte) (*NodeRecord, bool) {
 
 	s.mu.RLock()
 	rec, ok := s.records[keyHex]
-	s.mu.RUnlock()
+	defer s.mu.RUnlock()
 
-	if !ok {
+	if !ok || uint64(time.Now().UnixMilli()) > rec.ExpiresAt {
 		return nil, false
 	}
-	if uint64(time.Now().UnixMilli()) > rec.ExpiresAt {
-		s.mu.Lock()
-		delete(s.records, keyHex)
-		s.mu.Unlock()
-		return nil, false
-	}
-	return rec, true
+	return cloneRecord(rec), true
+}
+
+func cloneRecord(rec *NodeRecord) *NodeRecord {
+	copy := *rec
+	copy.IdentityPublicKey = slices.Clone(rec.IdentityPublicKey)
+	copy.Addresses = slices.Clone(rec.Addresses)
+	copy.Signature = slices.Clone(rec.Signature)
+	copy.E2EPubKey = slices.Clone(rec.E2EPubKey)
+	return &copy
 }
 
 // Count возвращает количество записей (для метрик).
@@ -118,7 +127,7 @@ func (s *Storage) GetOwnedRecords(self identity.NodeID) []*NodeRecord { // <--- 
 	var result []*NodeRecord
 	for _, rec := range s.records {
 		if rec.NodeID == self {
-			result = append(result, rec)
+			result = append(result, cloneRecord(rec))
 		}
 	}
 	return result

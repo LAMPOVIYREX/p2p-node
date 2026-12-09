@@ -18,7 +18,7 @@ var (
 )
 
 // PutRecord размещает подписанную запись на R=3 ближайших к ключу узлах.
-// Требуется минимум 2 подтверждения. Локально тоже сохраняет.
+// В сети с меньшим числом доступных узлов сохраняет на всех найденных.
 func (n *Node) PutRecord(rec *dht.NodeRecord) error {
 	if err := rec.Validate(time.Now()); err != nil {
 		return fmt.Errorf("invalid record: %w", err)
@@ -28,16 +28,18 @@ func (n *Node) PutRecord(rec *dht.NodeRecord) error {
 	var key routing.NodeID
 	copy(key[:], keyBytes[:])
 
-	closest := n.table.FindClosest(key, n.cfg.KBucketSize)
-	if len(closest) == 0 {
-		// Только локально
-		return n.storage.Put(rec)
+	// Locate replica holders across the overlay. A local routing view can
+	// omit the closest live peers, particularly after a bootstrap failure.
+	lookup := n.LookupNode(key)
+	replicas := lookup.ResponsiveClosest
+	if len(replicas) > n.cfg.ReplicationFactor {
+		replicas = replicas[:n.cfg.ReplicationFactor]
 	}
-
-	// Берём до 3 ближайших (без себя)
-	replicas := closest
-	if len(replicas) > 3 {
-		replicas = replicas[:3]
+	if len(replicas) == 0 {
+		if lookup.TableSizeBefore == 0 {
+			return n.storage.Put(rec)
+		}
+		return ErrNotEnoughReplicas
 	}
 
 	stored := 0
@@ -58,7 +60,7 @@ func (n *Node) PutRecord(rec *dht.NodeRecord) error {
 		"replicas_ok", stored,
 	)
 
-	if stored < 2 && len(replicas) >= 2 {
+	if stored < len(replicas) {
 		return ErrNotEnoughReplicas
 	}
 
@@ -157,7 +159,7 @@ func (n *Node) GetRecord(key [32]byte) (*dht.NodeRecord, error) {
 			n.table.AddOrUpdate(r.c)
 		}
 
-		if len(successful) >= n.cfg.KBucketSize {
+		if lookupConverged(candidates, queried, successful, target, n.cfg.KBucketSize) {
 			break
 		}
 	}
@@ -172,7 +174,7 @@ func (n *Node) storeRPC(c *routing.Contact, rec *dht.NodeRecord) error {
 		Sender: n.SelfContactWire(),
 		Record: rec.ToWire(),
 	}
-	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgStoreRequest, req, n.cfg.ReadTimeout())
+	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgStoreRequest, req, n.cfg.ReadTimeout(), c.NodeID)
 	if err != nil {
 		return err
 	}
@@ -195,7 +197,7 @@ func (n *Node) findValueRPC(c *routing.Contact, key [32]byte) (*dht.NodeRecord, 
 		Sender: n.SelfContactWire(),
 		Key:    fmt.Sprintf("%x", key[:]),
 	}
-	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgFindValueRequest, req, n.cfg.ReadTimeout())
+	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgFindValueRequest, req, n.cfg.ReadTimeout(), c.NodeID)
 	if err != nil {
 		return nil, nil, err
 	}

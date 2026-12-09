@@ -25,7 +25,7 @@ func (n *Node) HandlePing(ctx *rpc.ConnContext, f *transport.Frame) *transport.F
 		)
 		return n.errorFrame(f.RequestID, "bad_payload", err.Error())
 	}
-	sender, err := contactFromWire(p.Sender)
+	sender, err := authenticatedContact(ctx, p.Sender)
 	if err != nil {
 		// + лог ошибки контакта отправителя
 		n.logger.Warn("ping bad contact",
@@ -60,7 +60,7 @@ func (n *Node) HandleFindNode(ctx *rpc.ConnContext, f *transport.Frame) *transpo
 		)
 		return n.errorFrame(f.RequestID, "bad_payload", err.Error())
 	}
-	sender, err := contactFromWire(req.Sender)
+	sender, err := authenticatedContact(ctx, req.Sender)
 	if err != nil {
 		// + лог ошибки контакта отправителя
 		n.logger.Warn("find_node bad contact",
@@ -109,10 +109,11 @@ func (n *Node) HandleStore(ctx *rpc.ConnContext, f *transport.Frame) *transport.
 		return n.errorFrame(f.RequestID, "bad_payload", err.Error())
 	}
 
-	sender, err := contactFromWire(req.Sender)
-	if err == nil {
-		n.table.AddOrUpdate(sender)
+	sender, err := authenticatedContact(ctx, req.Sender)
+	if err != nil {
+		return n.errorFrame(f.RequestID, "bad_sender", err.Error())
 	}
+	n.table.AddOrUpdate(sender)
 
 	rec, err := dht.NodeRecordFromWire(req.Record)
 	if err != nil {
@@ -147,10 +148,11 @@ func (n *Node) HandleFindValue(ctx *rpc.ConnContext, f *transport.Frame) *transp
 		return n.errorFrame(f.RequestID, "bad_payload", err.Error())
 	}
 
-	sender, err := contactFromWire(req.Sender)
-	if err == nil {
-		n.table.AddOrUpdate(sender)
+	sender, err := authenticatedContact(ctx, req.Sender)
+	if err != nil {
+		return n.errorFrame(f.RequestID, "bad_sender", err.Error())
 	}
+	n.table.AddOrUpdate(sender)
 
 	var target [32]byte
 	b, err := hex.DecodeString(req.Key)
@@ -209,10 +211,18 @@ func (n *Node) errorFrame(rid [16]byte, code, msg string) *transport.Frame {
 }
 
 func (n *Node) pingPeer(addr string) (*routing.Contact, error) {
+	conn, err := n.pool.Get(addr)
+	if err != nil {
+		return nil, err
+	}
+	peer, ok := conn.AuthenticatedPeer()
+	if !ok {
+		return nil, rpc.ErrUnexpectedPeer
+	}
 	resp, err := n.rpc.SendRequest(addr, protocol.MsgPing, protocol.PingPayload{
 		Sender:      n.SelfContactWire(),
 		TimestampMs: uint64(time.Now().UnixMilli()),
-	}, n.cfg.PingTimeout())
+	}, n.cfg.PingTimeout(), peer)
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +237,9 @@ func (n *Node) pingPeer(addr string) (*routing.Contact, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.NodeID != peer {
+		return nil, rpc.ErrUnexpectedPeer
+	}
 	n.table.AddOrUpdate(c)
 	return c, nil
 }
@@ -235,7 +248,7 @@ func (n *Node) pingContact(c *routing.Contact) bool {
 	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgPing, protocol.PingPayload{
 		Sender:      n.SelfContactWire(),
 		TimestampMs: uint64(time.Now().UnixMilli()),
-	}, n.cfg.PingTimeout())
+	}, n.cfg.PingTimeout(), c.NodeID)
 	if err != nil {
 		return false
 	}
@@ -299,3 +312,22 @@ func parseNodeIDHex(s string) (routing.NodeID, error) {
 }
 
 var _ = fmt.Sprintf
+
+func matchesSession(ctx *rpc.ConnContext, expected routing.NodeID) bool {
+	if ctx == nil || ctx.Conn == nil {
+		return false
+	}
+	peer, ok := ctx.Conn.AuthenticatedPeer()
+	return ok && peer == expected
+}
+
+func authenticatedContact(ctx *rpc.ConnContext, wire protocol.ContactWire) (*routing.Contact, error) {
+	contact, err := contactFromWire(wire)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesSession(ctx, contact.NodeID) {
+		return nil, rpc.ErrUnexpectedPeer
+	}
+	return contact, nil
+}

@@ -76,3 +76,35 @@ func TestT3_3_FindValueAfterFailover(t *testing.T) {
 		t.Fatalf("wrong record: alias=%s", got.Alias)
 	}
 }
+
+func TestOwnerRepublishesBeforeRecordExpires(t *testing.T) {
+	cfg := mkCfg(t)
+	cfg.RecordTTLMs = 1600
+	cfg.RepublishIntervalMs = 200
+	owner := startTestNode(t, cfg)
+	var replicas []*Node
+	for range 3 {
+		peer := startTestNode(t, mkCfg(t))
+		owner.table.AddOrUpdate(peer.SelfContact())
+		replicas = append(replicas, peer)
+	}
+	record := dht.NewNodeRecord(owner.Identity(), []string{owner.SelfContact().Addr()},
+		1, owner.RecordTTL(), "republish-probe")
+	record.E2EPubKey = owner.E2EPublicKey()
+	if err := record.Sign(owner.Identity().Private); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.PutRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		for _, peer := range replicas {
+			copy, ok := peer.storage.Get(record.DHTKey())
+			if !ok || copy.SequenceNumber <= record.SequenceNumber ||
+				copy.ExpiresAt <= record.ExpiresAt || copy.Validate(time.Now()) != nil {
+				return false
+			}
+		}
+		return true
+	})
+}

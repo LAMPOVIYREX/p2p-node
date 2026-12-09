@@ -45,6 +45,12 @@ func bucketIndex(self, other NodeID) int {
 
 func nowMs() uint64 { return uint64(time.Now().UnixMilli()) }
 
+func cloneContact(c *Contact) *Contact {
+	copy := *c
+	copy.IdentityPublicKey = bytes.Clone(c.IdentityPublicKey)
+	return &copy
+}
+
 func (t *Table) AddOrUpdate(c *Contact) {
 	if c.NodeID == t.self {
 		t.logger.Debug("contact rejected", "reason", "self")
@@ -67,6 +73,7 @@ func (t *Table) AddOrUpdate(c *Contact) {
 		return
 	}
 
+	c = cloneContact(c)
 	t.mu.Lock()
 	b := t.buckets[idx]
 	if i := b.Find(c.NodeID); i >= 0 {
@@ -79,15 +86,14 @@ func (t *Table) AddOrUpdate(c *Contact) {
 			t.mu.Unlock()
 			return
 		}
-		existing.Host = c.Host
-		existing.Port = c.Port
-		existing.LastSeenMs = nowMs()
-		existing.LastVerifiedMs = nowMs()
+		c.LastSeenMs = nowMs()
+		c.LastVerifiedMs = c.LastSeenMs
+		b.contacts[i] = c
 		b.MoveToEnd(i)
 		t.logger.Debug("contact updated",
 			"bucket", idx,
 			"contact_id", logging.ShortBytes(c.NodeID[:]),
-			"addr", existing.Addr(),
+			"addr", c.Addr(),
 		)
 		t.mu.Unlock()
 		return
@@ -104,7 +110,7 @@ func (t *Table) AddOrUpdate(c *Contact) {
 		t.mu.Unlock()
 		return
 	}
-	lru := *b.LRU()
+	lru := b.LRU()
 	t.mu.Unlock()
 
 	if t.pinger == nil {
@@ -118,14 +124,16 @@ func (t *Table) AddOrUpdate(c *Contact) {
 	lruID := lru.NodeID
 	candidateID := c.NodeID
 	go func() {
-		alive := t.pinger(&lru)
+		alive := t.pinger(cloneContact(lru))
 		t.mu.Lock()
 		defer t.mu.Unlock()
 		b := t.buckets[idx]
+		// Ignore a probe whose LRU entry has changed since it started.
+		if b.Len() == 0 || b.LRU() != lru || b.Find(candidateID) >= 0 {
+			return
+		}
 		if alive {
-			if i := b.Find(lruID); i >= 0 {
-				b.MoveToEnd(i)
-			}
+			b.MoveToEnd(0)
 			t.logger.Debug("lru alive, newcomer rejected",
 				"bucket", idx,
 				"lru", logging.ShortBytes(lruID[:]),
@@ -133,9 +141,7 @@ func (t *Table) AddOrUpdate(c *Contact) {
 			)
 			return
 		}
-		if i := b.Find(lruID); i >= 0 {
-			b.contacts = append(b.contacts[:i], b.contacts[i+1:]...)
-		}
+		b.contacts = b.contacts[1:]
 		c.LastSeenMs = nowMs()
 		c.LastVerifiedMs = nowMs()
 		b.Append(c)
@@ -151,7 +157,9 @@ func (t *Table) FindClosest(target NodeID, n int) []*Contact {
 	t.mu.RLock()
 	var all []*Contact
 	for _, b := range t.buckets {
-		all = append(all, b.contacts...)
+		for _, c := range b.contacts {
+			all = append(all, cloneContact(c))
+		}
 	}
 	t.mu.RUnlock()
 
@@ -169,7 +177,9 @@ func (t *Table) AllContacts() []*Contact {
 	defer t.mu.RUnlock()
 	var all []*Contact
 	for _, b := range t.buckets {
-		all = append(all, b.contacts...)
+		for _, c := range b.contacts {
+			all = append(all, cloneContact(c))
+		}
 	}
 	return all
 }

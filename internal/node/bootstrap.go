@@ -12,6 +12,7 @@ import (
 var ErrNoBootstrapReachable = errors.New("no bootstrap peer reachable")
 
 func (n *Node) Bootstrap(peers []string) error {
+	joined := false
 	for _, addr := range peers {
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -44,23 +45,24 @@ func (n *Node) Bootstrap(peers []string) error {
 			"rtt_ms", time.Since(start).Milliseconds(),
 		)
 
-		res := n.LookupNode(n.self.NodeID)
-		n.logger.Info("bootstrap self-lookup complete",
-			"rpc", res.RPCs,
-			"iterations", res.Iterations,
-			"timeouts", len(res.Timeouts),
-			"duration_ms", res.Duration.Milliseconds(),
-			"table_size", len(n.table.AllContacts()),
-		)
-
-		// Требование 22.2 п.6: сохранить итоговое состояние таблицы
-		// после bootstrap. Ошибка сохранения не критична — просто логируем.
-		if path, err := n.SaveTableDump(); err != nil {
-			n.logger.Warn("post-bootstrap table dump failed", "err", err.Error())
-		} else {
-			n.logger.Debug("post-bootstrap table saved", "path", path)
-		}
-		return nil
+		joined = true
 	}
-	return ErrNoBootstrapReachable
+	if !joined {
+		return ErrNoBootstrapReachable
+	}
+
+	res := n.LookupNode(n.self.NodeID)
+	n.logger.Info("bootstrap self-lookup complete",
+		"rpc", res.RPCs,
+		"iterations", res.Iterations,
+		"timeouts", len(res.Timeouts),
+		"duration_ms", res.Duration.Milliseconds(),
+		"table_size", len(n.table.AllContacts()),
+	)
+	if path, err := n.SaveTableDump(); err != nil {
+		n.logger.Warn("post-bootstrap table dump failed", "err", err.Error())
+	} else {
+		n.logger.Debug("post-bootstrap table saved", "path", path)
+	}
+	return nil
 }

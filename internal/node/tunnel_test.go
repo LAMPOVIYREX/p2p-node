@@ -151,3 +151,164 @@ func TestT5_6_RebuildTunnel(t *testing.T) {
 		return ok && got.RecvSeq >= 1
 	})
 }
+
+// countIncoming возвращает (всего записей, дублей) для message_id в
+// входящей истории узла.
+func countIncoming(h *tunnel.History, messageID string) (total, dup int) {
+	for _, r := range h.Incoming() {
+		if r.MessageID == messageID {
+			total++
+			if r.Duplicate {
+				dup++
+			}
+		}
+	}
+	return total, dup
+}
+
+// T5.10 / E5-5: прикладное сообщение через пул туннелей — message_id,
+// сквозное подтверждение, локальная история результата на обеих сторонах
+// и дедупликация повтора (тот же message_id не обрабатывается повторно).
+func TestT5_10_ApplicationMessage(t *testing.T) {
+	nodes := startTestStar(t, 5)
+	a, dest := nodes[0], nodes[4]
+
+	payload := []byte("application message E5-5")
+	messageID, err := a.SendApplicationMessage(dest.self.NodeID, payload)
+	if err != nil {
+		t.Fatalf("SendApplicationMessage: %v", err)
+	}
+	if messageID == "" {
+		t.Fatal("empty message_id returned")
+	}
+
+	// 1. История отправителя: сообщение подтверждено (acked).
+	d, ok := a.MessageHistory().Get(messageID)
+	if !ok {
+		t.Fatal("sender history missing the message")
+	}
+	if d.State != tunnel.DeliveryAcked {
+		t.Fatalf("sender delivery state = %s, want acked", d.State)
+	}
+
+	// 2. История получателя: сообщение принято и расшифровано (не дубль).
+	waitFor(t, func() bool {
+		total, _ := countIncoming(dest.MessageHistory(), messageID)
+		return total >= 1
+	})
+	for _, r := range dest.MessageHistory().Incoming() {
+		if r.MessageID == messageID && !r.Duplicate {
+			if r.PlainBytes != len(payload) {
+				t.Fatalf("dest decrypted %d bytes, want %d", r.PlainBytes, len(payload))
+			}
+			break
+		}
+	}
+
+	// 3. Повтор того же message_id (например, ACK потерялся и отправитель
+	//    повторил) — получатель отмечает дубль и не обрабатывает повторно.
+	tid, ok := a.tunnels.NextTunnelForDest(a.self.NodeID, dest.self.NodeID)
+	if !ok {
+		t.Fatal("no pool tunnel after send")
+	}
+	if err := a.SendViaTunnelWithID(tid, messageID, payload); err != nil {
+		t.Fatalf("retransmit: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		total, dup := countIncoming(dest.MessageHistory(), messageID)
+		if total >= 2 && dup >= 1 {
+			// Ровно одна НЕ-дублирующая обработка.
+			if total-dup != 1 {
+				t.Fatalf("message processed %d times, want exactly 1", total-dup)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("retransmitted message was not recorded as duplicate at dest (E5-5)")
+}
+
+// T5.11 / E5-8: пул из >=3 туннелей с разнообразием маршрутов, переключением
+// при отказе и пополнением фоном. Прямой fallback получателю запрещён.
+func TestT5_11_TunnelPool(t *testing.T) {
+	nodes := startTestStar(t, 7)
+	a, dest := nodes[0], nodes[6]
+
+	// 1. Первая отправка строит пул; ждём минимум 3 ACTIVE-туннеля.
+	if _, err := a.SendApplicationMessage(dest.self.NodeID, []byte("pool warmup")); err != nil {
+		t.Fatalf("SendApplicationMessage warmup: %v", err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(a.tunnels.ActiveTunnelsForDest(a.self.NodeID, dest.self.NodeID)) >= 3 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	active := a.tunnels.ActiveTunnelsForDest(a.self.NodeID, dest.self.NodeID)
+	if len(active) < 3 {
+		t.Fatalf("pool size = %d, want >= 3 (E5-8)", len(active))
+	}
+
+	// 2. Разнообразие маршрутов: объединение ретрансляторов пула больше
+	//    одного маршрута (разные туннели не идут одним и тем же составом).
+	if len(a.tunnels.RelayersForDest(a.self.NodeID, dest.self.NodeID)) <= 3 {
+		t.Fatal("pool relayers show no route diversity (E5-8/E5-7)")
+	}
+
+	// 3. Отказ: останавливаем ретранслятора, используемого частью пула.
+	//    Доставка должна продолжиться без ручного вмешательства.
+	var victim *Node
+	for _, c := range a.tunnels.List() {
+		if c.ID == active[0] && len(c.Relayers) > 0 {
+			victim = nodeByPtr(t, nodes, c.Relayers[0])
+			break
+		}
+	}
+	if victim == nil {
+		t.Fatal("no relayer to stop")
+	}
+	victim.Stop()
+
+	// 4. Фоновый контур возвращает пул к 3 ACTIVE-туннелям без мёртвого узла.
+	deadline = time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		act := a.tunnels.ActiveTunnelsForDest(a.self.NodeID, dest.self.NodeID)
+		if len(act) >= 3 {
+			bad := false
+			for _, id := range act {
+				if tr, ok := a.tunnels.Get(id); ok {
+					for _, r := range tr.Relayers {
+						if r == victim.self.NodeID {
+							bad = true
+						}
+					}
+				}
+			}
+			if !bad {
+				break
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	act := a.tunnels.ActiveTunnelsForDest(a.self.NodeID, dest.self.NodeID)
+	if len(act) < 3 {
+		t.Fatalf("pool after failure = %d, want >= 3 (E5-8 recovery)", len(act))
+	}
+
+	// 5. Переключение без прямого fallback: доставка новым сообщением.
+	mid, err := a.SendApplicationMessage(dest.self.NodeID, []byte("after pool failure"))
+	if err != nil {
+		t.Fatalf("SendApplicationMessage after failure: %v", err)
+	}
+	deadline = time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		total, _ := countIncoming(dest.MessageHistory(), mid)
+		if total >= 1 {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("delivery over recovered pool failed (E5-8)")
+}

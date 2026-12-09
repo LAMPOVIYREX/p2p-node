@@ -27,6 +27,7 @@ type TunnelRegister struct {
 	Dest         ContactWire   `json:"dest"`
 	TunnelID     string        `json:"tunnel_id"`
 	Relayers     []ContactWire `json:"relayers"`
+	Signature    []byte        `json:"signature"`
 	SourceEphPub string        `json:"source_eph_pub"` // base64 X25519 pubkey инициатора
 	TTL          uint32        `json:"ttl"`
 }
@@ -40,18 +41,27 @@ type TunnelRegisterResponse struct {
 
 // TunnelData — ретранслятор пересылает зашифрованный payload дальше.
 // Payload уже E2E-зашифрован инициатором, поэтому ретранслятор его не читает.
+// MessageID — уникальный идентификатор прикладного сообщения (E5-5):
+// он не зависит от seq и позволяет получателю идемпотентно отбрасывать
+// повторы, даже если сообщение отправлено повторно по новому seq.
 type TunnelData struct {
-	TunnelID string `json:"tunnel_id"`
-	Seq      uint64 `json:"seq"`     // монотонный счётчик для дедупликации
-	Payload  string `json:"payload"` // base64 (E2E-шифротекст)
-	TTL      uint32 `json:"ttl"`     // уменьшается на каждом hop
+	TunnelID  string `json:"tunnel_id"`
+	MessageID string `json:"message_id"` // UUID прикладного сообщения (E5-5)
+	Seq       uint64 `json:"seq"`        // монотонный счётчик для дедупликации
+	Kind      string `json:"kind,omitempty"`
+	Payload   string `json:"payload"` // base64 (E2E-шифротекст)
+	TTL       uint32 `json:"ttl"`     // уменьшается на каждом hop
 }
 
-// TunnelAck — подтверждение доставки данных.
+// TunnelAck — подтверждение сквозной доставки данных (E5-5).
+// Возвращается получателем и кореллируется инициатором по MessageID;
+// DeliveredAtMs — unix-millis момента приёма у получателя.
 type TunnelAck struct {
-	TunnelID string `json:"tunnel_id"`
-	Seq      uint64 `json:"seq"`
-	Received bool   `json:"received"`
+	TunnelID      string `json:"tunnel_id"`
+	MessageID     string `json:"message_id"`
+	Seq           uint64 `json:"seq"`
+	Received      bool   `json:"received"`
+	DeliveredAtMs uint64 `json:"delivered_at_ms,omitempty"`
 }
 
 // TunnelClose — инициатор или ретранслятор закрывает туннель.

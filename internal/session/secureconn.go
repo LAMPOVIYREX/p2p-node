@@ -37,6 +37,9 @@ func (c *SecureConn) Write(p []byte) (int, error) {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 
+	if c.session.sendCounter == ^uint64(0) {
+		return 0, errors.New("session nonce exhausted")
+	}
 	c.session.sendCounter++
 	nonce := make([]byte, crypto.NonceSize)
 	binary.BigEndian.PutUint64(nonce[4:], c.session.sendCounter)
@@ -98,7 +101,6 @@ func (c *SecureConn) readNextFrame() error {
 		return fmt.Errorf("replay detected: nonce %d <= recvCounter %d",
 			recvNonce, c.session.recvCounter)
 	}
-	c.session.recvCounter = recvNonce
 
 	ciphertext := make([]byte, n)
 	if _, err := io.ReadFull(c.Conn, ciphertext); err != nil {
@@ -110,6 +112,7 @@ func (c *SecureConn) readNextFrame() error {
 		return err
 	}
 
+	c.session.recvCounter = recvNonce
 	c.readBuf = plaintext
 	return nil
 }

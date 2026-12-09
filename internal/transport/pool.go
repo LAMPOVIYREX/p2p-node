@@ -42,6 +42,13 @@ func NewPool(
 	}
 }
 
+// SetSourceIP is called before the pool starts opening connections.
+func (p *Pool) SetSourceIP(ip net.IP) {
+	if ip != nil && !ip.IsUnspecified() {
+		p.dialer.LocalAddr = &net.TCPAddr{IP: ip}
+	}
+}
+
 // SetOnNewConn ...
 func (p *Pool) SetOnNewConn(fn func(*Conn)) {
 	p.mu.Lock()
@@ -70,7 +77,9 @@ func (p *Pool) Get(addr string) (*Conn, error) {
 	}
 
 	p.logger.Debug("tcp connected, starting handshake", "addr", addr)
-	sess, err := session.ClientHandshake(nc, p.identity)
+	measured := &handshakeWrites{Conn: nc}
+	sess, err := session.ClientHandshake(measured, p.identity)
+	p.logger.Debug("handshake bytes sent", "size", measured.sent, "completed", err == nil)
 	if err != nil {
 		p.logger.Warn("handshake failed", "addr", addr, "err", err.Error())
 		_ = nc.Close()

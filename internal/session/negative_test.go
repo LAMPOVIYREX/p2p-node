@@ -238,3 +238,33 @@ type dummyAddr struct{}
 
 func (dummyAddr) Network() string { return "test" }
 func (dummyAddr) String() string  { return "dummy" }
+
+func TestReplayAcrossSessionDoesNotAdvanceCounter(t *testing.T) {
+	oldKey := bytes.Repeat([]byte{0xa1}, crypto.KeySize)
+	newKey := bytes.Repeat([]byte{0xb2}, crypto.KeySize)
+	var wire bytes.Buffer
+	old := NewSecureConn(&bufConn{Reader: bytes.NewReader(nil), Writer: &wire},
+		&Session{sendKey: oldKey, sendCounter: 41})
+	if _, err := old.Write([]byte("old-session")); err != nil {
+		t.Fatal(err)
+	}
+
+	current := &Session{recvKey: newKey}
+	receiver := NewSecureConn(&bufConn{Reader: &wire, Writer: io.Discard}, current)
+	buf := make([]byte, 64)
+	if n, err := receiver.Read(buf); err == nil || n != 0 {
+		t.Fatalf("old session record accepted: %d bytes, %v", n, err)
+	}
+	if current.recvCounter != 0 {
+		t.Fatalf("invalid record advanced counter to %d", current.recvCounter)
+	}
+
+	sender := NewSecureConn(&bufConn{Reader: bytes.NewReader(nil), Writer: &wire},
+		&Session{sendKey: newKey})
+	if _, err := sender.Write([]byte("new-session")); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := receiver.Read(buf); err != nil || string(buf[:n]) != "new-session" {
+		t.Fatalf("first valid record rejected: %d bytes, %v", n, err)
+	}
+}

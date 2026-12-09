@@ -1,12 +1,14 @@
 package node
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"time"
 
@@ -28,12 +30,6 @@ var (
 	ErrDestUnreachable     = errors.New("dest node is not reachable")
 )
 
-// tunnelTTL — время жизни туннеля по умолчанию.
-const tunnelTTL = 5 * time.Minute
-
-// tunnelDataTTL — стартовое значение hop-limit для туннельных сообщений.
-const tunnelDataTTL = 32
-
 // nodeRecordDHTKey возвращает DHT-ключ self-записи узла с заданным NodeID.
 // Совпадает со схемой dht.NodeRecord.DHTKey для записи без псевдонима.
 func nodeRecordDHTKey(id routing.NodeID) [32]byte {
@@ -43,16 +39,20 @@ func nodeRecordDHTKey(id routing.NodeID) [32]byte {
 // BuildTunnel выбирает живые ретрансляторы, согласует их и возвращает
 // туннель в состоянии ACTIVE.
 func (n *Node) BuildTunnel(dest routing.NodeID) (*tunnel.Tunnel, error) {
-	return n.buildTunnel(dest, nil)
+	return n.buildTunnel(dest, nil, nil)
 }
 
 // BuildTunnelExcluding строит туннель, не используя узлы из exclude.
 // Применяется при автоматическом перестроении после отказа ретранслятора (E5-6).
 func (n *Node) BuildTunnelExcluding(dest routing.NodeID, exclude []routing.NodeID) (*tunnel.Tunnel, error) {
-	return n.buildTunnel(dest, exclude)
+	return n.buildTunnel(dest, exclude, nil)
 }
 
-func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunnel.Tunnel, error) {
+// buildTunnel строит один туннель к dest.
+// exclude — жёсткое исключение (мёртвые узлы);
+// avoid — мягкое исключение: кандидаты уже занятые пулом туннелей (E5-8,
+// разнообразие маршрутов). При нехватке свободных узлов avoid нарушается.
+func (n *Node) buildTunnel(dest routing.NodeID, exclude, avoid []routing.NodeID) (*tunnel.Tunnel, error) {
 	// 1. Ищем dest через DHT: обновляет таблицу и подтверждает достижимость.
 	res := n.LookupNode(dest)
 	if !res.Success && n.findContact(dest) == nil {
@@ -77,7 +77,7 @@ func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunn
 	}
 
 	// 3. Выбираем живых ретрансляторов (E5-7: причины отклонения логируются).
-	relayers, err := n.pickRelayers(dest, exclude, n.tunnels.MinRelayers)
+	relayers, err := n.pickRelayers(dest, exclude, avoid, n.tunnels.MinRelayers)
 	if err != nil {
 		return nil, err
 	}
@@ -99,16 +99,18 @@ func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunn
 	}
 
 	tun := &tunnel.Tunnel{
-		ID:         tid,
-		Source:     n.self.NodeID,
-		Dest:       dest,
-		Relayers:   relayerIDs,
-		State:      tunnel.StateBuilding,
-		CreatedAt:  time.Now(),
-		TTL:        tunnelTTL,
-		MyEphPriv:  sourceEphPriv,
-		MyEphPub:   sourceEphPub,
-		PeerEphPub: destRecord.E2EPubKey,
+		ID:            tid,
+		Source:        n.self.NodeID,
+		Dest:          dest,
+		Relayers:      relayerIDs,
+		RouteContacts: relayers,
+		DestContact:   destContact,
+		State:         tunnel.StateBuilding,
+		CreatedAt:     time.Now(),
+		TTL:           n.cfg.TunnelTTL(),
+		MyEphPriv:     sourceEphPriv,
+		MyEphPub:      sourceEphPub,
+		PeerEphPub:    destRecord.E2EPubKey,
 	}
 
 	if err := n.tunnels.Add(tun); err != nil {
@@ -126,7 +128,7 @@ func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunn
 		Dest:     contactToWire(destContact),
 		TunnelID: tid,
 		Relayers: relayerWires,
-		TTLMs:    uint64(tunnelTTL.Milliseconds()),
+		TTLMs:    uint64(n.cfg.TunnelTTL().Milliseconds()),
 	}
 
 	// 5. Каждый ретранслятор подтверждает включение (E5-2).
@@ -159,8 +161,14 @@ func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunn
 		TunnelID:     tid,
 		Relayers:     relayerWires,
 		SourceEphPub: base64.StdEncoding.EncodeToString(sourceEphPub),
-		TTL:          tunnelDataTTL,
+		TTL:          uint32(n.cfg.TunnelHopLimit),
 	}
+	signed, err := registerTranscript(reg)
+	if err != nil {
+		n.tunnels.Remove(tid)
+		return nil, err
+	}
+	reg.Signature = ed25519.Sign(n.self.Private, signed)
 	accepted, err := n.sendTunnelRegister(relayers[0], reg)
 	if err != nil || !accepted {
 		n.tunnels.SetState(tid, tunnel.StateDead)
@@ -174,9 +182,11 @@ func (n *Node) buildTunnel(dest routing.NodeID, exclude []routing.NodeID) (*tunn
 }
 
 // pickRelayers отбирает need живых ретрансляторов из таблицы маршрутизации.
-// Исключает self, dest и узлы из exclude; кандидат проверяется PING-ом,
-// отказ логируется (E5-7).
-func (n *Node) pickRelayers(dest routing.NodeID, exclude []routing.NodeID, need int) ([]*routing.Contact, error) {
+// Исключает self, dest и узлы из exclude (жёсткое исключение); кандидатов
+// из avoid (мягкое исключение — узлы уже занятые пулом, E5-8) сначала
+// пропускает и добирает только при нехватке свободных. Каждый кандидат
+// проверяется PING-ом, отказ логируется (E5-7).
+func (n *Node) pickRelayers(dest routing.NodeID, exclude, avoid []routing.NodeID, need int) ([]*routing.Contact, error) {
 	isExcluded := func(id routing.NodeID) bool {
 		if id == dest || id == n.self.NodeID {
 			return true
@@ -188,22 +198,64 @@ func (n *Node) pickRelayers(dest routing.NodeID, exclude []routing.NodeID, need 
 		}
 		return false
 	}
+	isAvoided := func(id routing.NodeID) bool {
+		for _, a := range avoid {
+			if a == id {
+				return true
+			}
+		}
+		return false
+	}
 
-	var chosen []*routing.Contact
-	for _, c := range n.table.AllContacts() {
-		if len(chosen) == need {
-			break
+	// PING-кэш: кандидаты могут перебираться дважды (свободные + добор).
+	pingOK := map[routing.NodeID]bool{}
+	ping := func(c *routing.Contact) bool {
+		if ok, seen := pingOK[c.NodeID]; seen {
+			return ok
 		}
-		if isExcluded(c.NodeID) {
-			continue
-		}
-		if !n.pingContact(c) {
+		ok := n.probeRelayer(c)
+		pingOK[c.NodeID] = ok
+		if !ok {
 			n.logger.Warn("relayer candidate rejected: ping failed",
 				"peer", logging.ShortBytes(c.NodeID[:]),
 			)
+		}
+		return ok
+	}
+
+	contacts := n.table.AllContacts()
+	n.orderRelayers(contacts)
+	var chosen []*routing.Contact
+	chosenSet := map[routing.NodeID]bool{}
+
+	// Проход 1: свободные кандидаты (не занятые пулом).
+	for _, c := range contacts {
+		if len(chosen) == need {
+			break
+		}
+		if isExcluded(c.NodeID) || isAvoided(c.NodeID) || chosenSet[c.NodeID] {
+			continue
+		}
+		if !ping(c) {
 			continue
 		}
 		chosen = append(chosen, c)
+		chosenSet[c.NodeID] = true
+	}
+
+	// Проход 2: не хватает — допускаем повторное использование узлов пула.
+	for _, c := range contacts {
+		if len(chosen) == need {
+			break
+		}
+		if isExcluded(c.NodeID) || chosenSet[c.NodeID] {
+			continue
+		}
+		if !ping(c) {
+			continue
+		}
+		chosen = append(chosen, c)
+		chosenSet[c.NodeID] = true
 	}
 
 	if len(chosen) < need {
@@ -243,64 +295,221 @@ func contactFromRecord(rec *dht.NodeRecord) *routing.Contact {
 // SendViaTunnel отправляет E2E-зашифрованные данные через существующий туннель.
 // При недоступности маршрута туннель переводится в DEGRADED, восстановление
 // выполнит фоновая проверка живости (E5-6).
+//
+// Генерирует message_id и записывает доставку в историю (E5-5).
 func (n *Node) SendViaTunnel(tunnelID string, plaintext []byte) error {
+	messageID := uuid.New().String()
+	seq, err := n.sendAppMessage(tunnelID, messageID, "", plaintext)
+	n.msgHistory.TrackOutgoing(&tunnel.Delivery{
+		MessageID: messageID,
+		TunnelID:  tunnelID,
+		Seq:       seq,
+		State:     tunnel.DeliveryPending,
+		SentAt:    time.Now(),
+	})
+	n.msgHistory.Complete(messageID, err == nil, errString(err))
+	return err
+}
+
+// errString — текстовое представление ошибки для истории (пусто при nil).
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// SendViaTunnelWithID отправляет сообщение с указанным message_id через
+// конкретный туннель (без пула). Повторная отправка того же message_id
+// детектируется получателем как дубль и не обрабатывается вторично (E5-5).
+// Используется для идемпотентного повтора, когда ACK не был получен.
+func (n *Node) SendViaTunnelWithID(tunnelID, messageID string, plaintext []byte) error {
+	seq, err := n.sendAppMessage(tunnelID, messageID, "", plaintext)
+	n.msgHistory.TrackOutgoing(&tunnel.Delivery{
+		MessageID: messageID,
+		TunnelID:  tunnelID,
+		Seq:       seq,
+		State:     tunnel.DeliveryPending,
+		SentAt:    time.Now(),
+	})
+	n.msgHistory.Complete(messageID, err == nil, errString(err))
+	return err
+}
+
+// sendAppMessage отправляет прикладное сообщение по заданному туннелю.
+// message_id — уникальный идентификатор (E5-5); при повторной отправке
+// того же message_id получатель отбрасывает дубль. Запись истории
+// создаётся здесь, завершается — у вызывающего (пул может повторить
+// попытку по другому туннелю с тем же message_id).
+// sendAppMessage отправляет прикладное сообщение по заданному туннелю.
+// message_id — уникальный идентификатор (E5-5); при повторной отправке
+// того же message_id получатель отбрасывает дубль. Возвращает seq,
+// под которым сообщение ушло. Историю доставки ведёт вызывающий:
+// пул может повторить попытку по другому туннелю с тем же message_id,
+// поэтому запись создаётся и закрывается ровно один раз на операцию.
+func (n *Node) sendAppMessage(tunnelID, messageID, kind string, plaintext []byte) (uint64, error) {
 	tun, ok := n.tunnels.Get(tunnelID)
 	if !ok {
-		return tunnel.ErrTunnelNotFound
+		return 0, tunnel.ErrTunnelNotFound
 	}
 	state, _ := n.tunnels.State(tunnelID)
 	if state != tunnel.StateActive {
-		return fmt.Errorf("tunnel not active: state=%d", state)
+		return 0, fmt.Errorf("tunnel not active: state=%d", state)
 	}
 
 	if len(tun.Relayers) == 0 {
-		return errors.New("no relayers in tunnel")
-	}
-
-	payload, err := encryptTunnelPayloadE2E(tun.MyEphPriv, tun.PeerEphPub, plaintext)
-	if err != nil {
-		return err
+		return 0, errors.New("no relayers in tunnel")
 	}
 
 	contact := n.findContact(tun.Relayers[0])
+	if contact == nil && len(tun.RouteContacts) > 0 {
+		contact = tun.RouteContacts[0]
+	}
 	if contact == nil {
-		n.tunnels.MarkDegraded(tunnelID)
-		return errors.New("first relayer not in table")
+		n.markTunnelDegraded(tunnelID, "delivery")
+		return 0, errors.New("first relayer not in table")
 	}
 
 	seq := tun.NextSentSeq()
 	dataMsg := protocol.TunnelData{
-		TunnelID: tunnelID,
-		Seq:      seq,
-		Payload:  base64.StdEncoding.EncodeToString(payload),
-		TTL:      tunnelDataTTL,
+		TunnelID:  tunnelID,
+		MessageID: messageID,
+		Seq:       seq,
+		Kind:      kind,
+		TTL:       uint32(n.cfg.TunnelHopLimit),
 	}
 
-	resp, err := n.rpc.SendRequest(contact.Addr(), protocol.MsgTunnelData, dataMsg, n.cfg.TunnelDataTimeout())
+	payload, err := encryptTunnelPayloadE2E(tun.MyEphPriv, tun.PeerEphPub, plaintext, tunnelDataAAD(dataMsg))
 	if err != nil {
-		// Ретранслятор не ответил — маршрут деградирован.
-		n.tunnels.MarkDegraded(tunnelID)
-		return err
+		return seq, err
+	}
+	dataMsg.Payload = base64.StdEncoding.EncodeToString(payload)
+
+	resp, err := n.rpc.SendRequest(contact.Addr(), protocol.MsgTunnelData, dataMsg, n.cfg.TunnelDataTimeout(), contact.NodeID)
+	if err != nil {
+		n.markTunnelDegraded(tunnelID, "delivery")
+		return seq, err
 	}
 	if resp.Type != protocol.MsgTunnelAck {
-		n.tunnels.MarkDegraded(tunnelID)
-		return errors.New("unexpected response to TunnelData")
+		n.markTunnelDegraded(tunnelID, "delivery")
+		return seq, errors.New("unexpected response to TunnelData")
 	}
 
 	var ack protocol.TunnelAck
 	if err := protocol.DecodePayload(resp.Payload, &ack); err != nil {
-		return err
+		return seq, err
 	}
-	if !ack.Received {
-		n.tunnels.MarkDegraded(tunnelID)
-		return errors.New("tunnel data not received by dest")
+	if !validTunnelAck(ack, dataMsg) {
+		n.markTunnelDegraded(tunnelID, "delivery")
+		return seq, errors.New("tunnel data not received by dest")
 	}
 
 	n.logger.Debug("sent via tunnel",
 		"tunnel_id", tunnelID,
+		"message_id", messageID,
 		"seq", seq,
 		"bytes", len(payload),
 	)
+	return seq, nil
+}
+
+// SendApplicationMessage — E5-5 + E5-8: отправляет прикладное сообщение
+// через пул туннелей к dest. Убеждается, что пул содержит как минимум
+// TunnelPool() активных туннелей; если один из них деградирует —
+// переключается на следующий туннель пула. Прямая отправка к dest
+// без туннеля не выполняется (E5-8).
+func (n *Node) SendApplicationMessage(dest routing.NodeID, plaintext []byte) (string, error) {
+	return n.sendApplication(dest, "", plaintext)
+}
+
+func (n *Node) sendApplication(dest routing.NodeID, kind string, plaintext []byte) (string, error) {
+	if err := n.EnsureTunnelPool(dest); err != nil {
+		return "", err
+	}
+
+	messageID := uuid.New().String()
+	tried := map[string]bool{}
+	var lastErr error
+	var usedTunnel string
+	var usedSeq uint64
+
+	for {
+		tid, ok := n.tunnels.NextTunnelForDest(n.self.NodeID, dest)
+		if !ok || tried[tid] {
+			break
+		}
+		tried[tid] = true
+		n.logger.Info("automatic route selected", "tunnel_id", tid, "message_id", messageID)
+
+		seq, err := n.sendAppMessage(tid, messageID, kind, plaintext)
+		if err != nil {
+			lastErr = err
+			n.logger.Warn("tunnel send failed, switching within pool",
+				"tunnel_id", tid, "message_id", messageID, "err", err)
+			continue
+		}
+		usedTunnel, usedSeq = tid, seq
+		n.msgHistory.TrackOutgoing(&tunnel.Delivery{
+			MessageID: messageID,
+			TunnelID:  tid,
+			Seq:       seq,
+			State:     tunnel.DeliveryPending,
+			SentAt:    time.Now(),
+		})
+		n.msgHistory.Complete(messageID, true, "")
+		n.logger.Info("automatic route acknowledged", "tunnel_id", tid, "message_id", messageID)
+		return messageID, nil
+	}
+
+	if lastErr == nil {
+		lastErr = errors.New("no active tunnels in pool")
+	}
+	n.msgHistory.TrackOutgoing(&tunnel.Delivery{
+		MessageID: messageID,
+		TunnelID:  usedTunnel,
+		Seq:       usedSeq,
+		State:     tunnel.DeliveryPending,
+		SentAt:    time.Now(),
+	})
+	n.msgHistory.Complete(messageID, false, lastErr.Error())
+	return "", fmt.Errorf("all pool tunnels failed: %w", lastErr)
+}
+
+// EnsureTunnelPool — E5-8: гарантирует, что у инициатора существует
+// как минимум TunnelPool() активных туннелей к dest. Получатель помечается
+// как пулевой: фоновый контур живости поддерживает этот размер.
+// Новые туннели предпочитают ещё не задействованные узлы (path diversity),
+// но при нехватке свободных кандидатов используют уже занятые.
+func (n *Node) EnsureTunnelPool(dest routing.NodeID) error {
+	n.tunnels.MarkPoolDest(dest)
+	target := n.cfg.TunnelPool()
+	active := n.tunnels.ActiveTunnelsForDest(n.self.NodeID, dest)
+	var firstErr error
+
+	for len(active) < target {
+		avoid := n.tunnels.RelayersForDest(n.self.NodeID, dest)
+		tun, err := n.buildTunnel(dest, nil, avoid)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			n.logger.Warn("pool tunnel build failed",
+				"dest", logging.ShortBytes(dest[:]),
+				"active", len(active), "target", target,
+				"err", err.Error())
+			break
+		}
+		active = append(active, tun.ID)
+	}
+
+	// Частичный успех допустим: если есть хотя бы один ACTIVE-туннель,
+	// отправка возможна; недостающие попробуем достроить в фоновом контуре.
+	if len(active) == 0 {
+		if firstErr != nil {
+			return firstErr
+		}
+		return errors.New("ensure tunnel pool: no active tunnels and no error")
+	}
 	return nil
 }
 
@@ -329,7 +538,9 @@ func (n *Node) tunnelHealthLoop() {
 		case <-n.stopTunnelHealth:
 			return
 		case <-ticker.C:
+			n.files.expire(time.Now())
 			n.checkOwnedTunnels()
+			n.replenishPools()
 		}
 	}
 }
@@ -356,7 +567,7 @@ func (n *Node) checkOwnedTunnels() {
 			"tunnel_id", tun.ID,
 			"dead_relayers", len(dead),
 		)
-		n.tunnels.MarkDegraded(tun.ID)
+		n.markTunnelDegraded(tun.ID, "health")
 		n.rebuildDegradedTunnel(tun, dead)
 	}
 }
@@ -364,9 +575,16 @@ func (n *Node) checkOwnedTunnels() {
 // deadRelayers возвращает NodeID ретрансляторов, не ответивших на PING.
 func (n *Node) deadRelayers(tun *tunnel.Tunnel) []routing.NodeID {
 	var dead []routing.NodeID
-	for _, id := range tun.Relayers {
+	for i, id := range tun.Relayers {
 		c := n.findContact(id)
-		if c == nil || !n.pingContact(c) {
+		if c == nil && i < len(tun.RouteContacts) {
+			c = tun.RouteContacts[i]
+		}
+		if c == nil {
+			dead = append(dead, id)
+			continue
+		}
+		if !n.probeRelayer(c) && n.relayFailureStreak(id) >= n.cfg.RelayFailureThreshold {
 			dead = append(dead, id)
 		}
 	}
@@ -394,6 +612,21 @@ func (n *Node) rebuildDegradedTunnel(tun *tunnel.Tunnel, dead []routing.NodeID) 
 	n.tunnels.Remove(tun.ID)
 }
 
+// replenishPools — E5-8: пополняет до настроенного размера только те пулы
+// туннелей, которые были явно запрошены (SendApplicationMessage или
+// EnsureTunnelPool помечают dest через MarkPoolDest). Одиночные туннели,
+// построенные через BuildTunnel, не трогаются.
+func (n *Node) replenishPools() {
+	for _, dest := range n.tunnels.PoolDests() {
+		if err := n.EnsureTunnelPool(dest); err != nil {
+			n.logger.Warn("pool replenish failed",
+				"dest", logging.ShortBytes(dest[:]),
+				"err", err.Error(),
+			)
+		}
+	}
+}
+
 // ---- Хендлеры входящих туннельных сообщений ----
 
 // HandleTunnelBuild — узел принят в цепочку как ретранслятор.
@@ -407,7 +640,7 @@ func (n *Node) HandleTunnelBuild(ctx *rpc.ConnContext, f *transport.Frame) *tran
 		})
 	}
 
-	sender, err := contactFromWire(req.Sender)
+	sender, err := authenticatedContact(ctx, req.Sender)
 	if err != nil {
 		return n.buildFrame(protocol.MsgTunnelBuildResponse, f.RequestID, protocol.TunnelBuildResponse{
 			TunnelID: req.TunnelID,
@@ -445,18 +678,20 @@ func (n *Node) HandleTunnelBuild(ctx *rpc.ConnContext, f *transport.Frame) *tran
 	}
 
 	ttl := time.Duration(req.TTLMs) * time.Millisecond
-	if ttl <= 0 {
-		ttl = tunnelTTL
+	if ttl <= 0 || ttl > n.cfg.TunnelTTL() {
+		ttl = n.cfg.TunnelTTL()
 	}
 
 	tun := &tunnel.Tunnel{
-		ID:        req.TunnelID,
-		Source:    sender.NodeID,
-		Dest:      destContact.NodeID,
-		Relayers:  chainIDs,
-		State:     tunnel.StateActive,
-		CreatedAt: time.Now(),
-		TTL:       ttl,
+		ID:            req.TunnelID,
+		Source:        sender.NodeID,
+		Dest:          destContact.NodeID,
+		Relayers:      chainIDs,
+		RouteContacts: chain,
+		DestContact:   destContact,
+		State:         tunnel.StateActive,
+		CreatedAt:     time.Now(),
+		TTL:           ttl,
 	}
 
 	if _, exists := n.tunnels.Get(req.TunnelID); exists {
@@ -509,22 +744,27 @@ func (n *Node) HandleTunnelRegister(ctx *rpc.ConnContext, f *transport.Frame) *t
 		return n.errorFrame(f.RequestID, "bad_relayers", err.Error())
 	}
 
-	n.table.AddOrUpdate(sender)
-	n.table.AddOrUpdate(destContact)
-	for _, c := range chain {
-		n.table.AddOrUpdate(c)
+	signed, err := registerTranscript(msg)
+	if err != nil || !ed25519.Verify(sender.IdentityPublicKey, signed, msg.Signature) {
+		return n.errorFrame(f.RequestID, "bad_signature", "invalid tunnel registration signature")
+	}
+	if !n.validTunnelPredecessor(ctx, sender.NodeID, destContact.NodeID, chainIDs) {
+		return n.errorFrame(f.RequestID, "bad_hop", "registration arrived from unexpected hop")
+	}
+	if destContact.NodeID != n.self.NodeID {
+		known, ok := n.tunnels.Get(msg.TunnelID)
+		if !ok || known.Source != sender.NodeID || known.Dest != destContact.NodeID || !slices.Equal(known.Relayers, chainIDs) {
+			return n.errorFrame(f.RequestID, "bad_route", "unknown or mismatched route")
+		}
 	}
 
 	// Мы — получатель: создаём туннель со своими ключами.
 	if destContact.NodeID == n.self.NodeID {
 		ephPub, err := base64.StdEncoding.DecodeString(msg.SourceEphPub)
 		if err != nil || len(ephPub) != 32 {
-			return n.errorFrame(f.RequestID, "bad_source_eph_pub", err.Error())
+			return n.errorFrame(f.RequestID, "bad_source_eph_pub", "invalid X25519 public key")
 		}
-		ttl := time.Duration(msg.TTL) * time.Second
-		if ttl <= 0 {
-			ttl = tunnelTTL
-		}
+		ttl := n.cfg.TunnelTTL()
 		tun := &tunnel.Tunnel{
 			ID:         msg.TunnelID,
 			Source:     sender.NodeID,
@@ -562,7 +802,7 @@ func (n *Node) HandleTunnelRegister(ctx *rpc.ConnContext, f *transport.Frame) *t
 	}
 
 	msg.TTL--
-	resp, err := n.rpc.SendRequest(nextContact.Addr(), protocol.MsgTunnelRegister, msg, n.cfg.TunnelDataTimeout())
+	resp, err := n.rpc.SendRequest(nextContact.Addr(), protocol.MsgTunnelRegister, msg, n.cfg.TunnelDataTimeout(), nextContact.NodeID)
 	if err != nil {
 		return n.errorFrame(f.RequestID, "relay_failed", err.Error())
 	}
@@ -593,50 +833,95 @@ func (n *Node) HandleTunnelData(ctx *rpc.ConnContext, f *transport.Frame) *trans
 		return n.errorFrame(f.RequestID, "tunnel_not_found", "unknown tunnel id")
 	}
 
+	if !n.validTunnelPredecessor(ctx, tun.Source, tun.Dest, tun.Relayers) {
+		return n.errorFrame(f.RequestID, "bad_hop", "data arrived from unexpected hop")
+	}
+
 	// Мы получатель — расшифровываем E2E-payload.
 	if tun.Dest == n.self.NodeID {
 		payload, err := base64.StdEncoding.DecodeString(msg.Payload)
 		if err != nil {
 			return n.errorFrame(f.RequestID, "bad_payload", err.Error())
 		}
-		if !tun.NoteReceived(msg.Seq) {
-			// Дедупликация: повтор того же seq не обрабатывается вторично,
-			// но подтверждение отдаётся.
-			n.logger.Debug("duplicate tunnel data ignored",
-				"tunnel_id", msg.TunnelID,
-				"seq", msg.Seq,
-			)
-			return n.buildFrame(protocol.MsgTunnelAck, f.RequestID, protocol.TunnelAck{
-				TunnelID: msg.TunnelID,
-				Seq:      msg.Seq,
-				Received: true,
-			})
-		}
-		plaintext, err := decryptTunnelPayloadE2E(tun.MyEphPriv, tun.PeerEphPub, payload)
+
+		plaintext, err := decryptTunnelPayloadE2E(tun.MyEphPriv, tun.PeerEphPub, payload, tunnelDataAAD(msg))
 		if err != nil {
 			return n.errorFrame(f.RequestID, "decrypt_failed", err.Error())
 		}
+
+		switch msg.Kind {
+		case "":
+		case fileBlockKind:
+			if err := n.files.receive(n.cfg.NodeStateDir, tun.Source, plaintext); err != nil {
+				return n.errorFrame(f.RequestID, "file_block_rejected", err.Error())
+			}
+		default:
+			return n.errorFrame(f.RequestID, "unknown_application_kind", "unsupported application kind")
+		}
+
+		// Дедупликация прикладного сообщения (E5-5): основной ключ —
+		// message_id на уровне узла-получателя (повтор может прийти по
+		// любому туннелю пула). seq остаётся резервным механизмом для
+		// сообщений без message_id.
+		duplicate := false
+		if msg.MessageID != "" {
+			duplicate = !n.msgHistory.MarkReceived(msg.MessageID)
+			tun.NoteReceived(msg.Seq)
+		} else {
+			duplicate = !tun.NoteReceived(msg.Seq)
+		}
+		if duplicate {
+			n.msgHistory.TrackIncoming(&tunnel.ReceivedRecord{
+				MessageID:  msg.MessageID,
+				TunnelID:   msg.TunnelID,
+				Seq:        msg.Seq,
+				Duplicate:  true,
+				ReceivedAt: time.Now(),
+			})
+			n.logger.Debug("duplicate tunnel data ignored",
+				"tunnel_id", msg.TunnelID,
+				"message_id", msg.MessageID,
+				"seq", msg.Seq,
+			)
+			return n.buildFrame(protocol.MsgTunnelAck, f.RequestID, protocol.TunnelAck{
+				TunnelID:      msg.TunnelID,
+				MessageID:     msg.MessageID,
+				Seq:           msg.Seq,
+				Received:      true,
+				DeliveredAtMs: uint64(time.Now().UnixMilli()),
+			})
+		}
+		n.msgHistory.TrackIncoming(&tunnel.ReceivedRecord{
+			MessageID:  msg.MessageID,
+			TunnelID:   msg.TunnelID,
+			Seq:        msg.Seq,
+			PlainBytes: len(plaintext),
+			ReceivedAt: time.Now(),
+		})
 		n.logger.Info("tunnel data received (we are dest)",
 			"tunnel_id", msg.TunnelID,
+			"message_id", msg.MessageID,
 			"seq", msg.Seq,
 			"bytes", len(plaintext),
 		)
 		return n.buildFrame(protocol.MsgTunnelAck, f.RequestID, protocol.TunnelAck{
-			TunnelID: msg.TunnelID,
-			Seq:      msg.Seq,
-			Received: true,
+			TunnelID:      msg.TunnelID,
+			MessageID:     msg.MessageID,
+			Seq:           msg.Seq,
+			Received:      true,
+			DeliveredAtMs: uint64(time.Now().UnixMilli()),
 		})
 	}
 
 	// Мы ретранслятор — пересылаем следующему хопу цепочки.
 	chainIDs := tun.Relayers
-	nextContact, err := n.nextHop(msg.TunnelID, chainIDs, nil, nil)
+	nextContact, err := n.nextHop(msg.TunnelID, chainIDs, tun.RouteContacts, tun.DestContact)
 	if err != nil {
 		return n.errorFrame(f.RequestID, "next_not_found", err.Error())
 	}
 
 	msg.TTL--
-	resp, err := n.rpc.SendRequest(nextContact.Addr(), protocol.MsgTunnelData, msg, n.cfg.TunnelDataTimeout())
+	resp, err := n.rpc.SendRequest(nextContact.Addr(), protocol.MsgTunnelData, msg, n.cfg.TunnelDataTimeout(), nextContact.NodeID)
 	if err != nil {
 		return n.errorFrame(f.RequestID, "relay_failed", err.Error())
 	}
@@ -644,17 +929,19 @@ func (n *Node) HandleTunnelData(ctx *rpc.ConnContext, f *transport.Frame) *trans
 		return n.errorFrame(f.RequestID, "bad_relay_ack", "expected ack")
 	}
 
+	var ack protocol.TunnelAck
+	if err := protocol.DecodePayload(resp.Payload, &ack); err != nil || !validTunnelAck(ack, msg) {
+		return n.errorFrame(f.RequestID, "bad_relay_ack", "acknowledgement does not match data")
+	}
+
 	n.logger.Debug("tunnel data relayed",
 		"tunnel_id", msg.TunnelID,
+		"message_id", msg.MessageID,
 		"seq", msg.Seq,
 		"next", logging.ShortBytes(nextContact.NodeID[:]),
 	)
 
-	return n.buildFrame(protocol.MsgTunnelAck, f.RequestID, protocol.TunnelAck{
-		TunnelID: msg.TunnelID,
-		Seq:      msg.Seq,
-		Received: true,
-	})
+	return n.buildFrame(protocol.MsgTunnelAck, f.RequestID, ack)
 }
 
 // nextHop определяет, кому пересылать сообщение дальше: следующий по цепочке
@@ -704,7 +991,7 @@ func (n *Node) nextHop(tunnelID string, chainIDs []routing.NodeID, fallbackConta
 
 // sendTunnelBuild отправляет BuildRequest одному ретранслятору.
 func (n *Node) sendTunnelBuild(c *routing.Contact, req protocol.TunnelBuildRequest) (bool, error) {
-	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgTunnelBuildRequest, req, n.cfg.TunnelDataTimeout())
+	resp, err := n.rpc.SendRequest(c.Addr(), protocol.MsgTunnelBuildRequest, req, n.cfg.TunnelDataTimeout(), c.NodeID)
 	if err != nil {
 		return false, err
 	}
@@ -720,7 +1007,7 @@ func (n *Node) sendTunnelBuild(c *routing.Contact, req protocol.TunnelBuildReque
 
 // sendTunnelRegister отправляет Register первому ретранслятору цепочки.
 func (n *Node) sendTunnelRegister(firstRelayer *routing.Contact, reg protocol.TunnelRegister) (bool, error) {
-	resp, err := n.rpc.SendRequest(firstRelayer.Addr(), protocol.MsgTunnelRegister, reg, n.cfg.TunnelDataTimeout())
+	resp, err := n.rpc.SendRequest(firstRelayer.Addr(), protocol.MsgTunnelRegister, reg, n.cfg.TunnelDataTimeout(), firstRelayer.NodeID)
 	if err != nil {
 		return false, err
 	}
@@ -766,7 +1053,7 @@ func containsNodeID(ids []routing.NodeID, target routing.NodeID) bool {
 // только эфемерный публичный ключ и шифротекст (E5-4).
 
 // encryptTunnelPayloadE2E шифрует payload для dest через ECDH X25519.
-func encryptTunnelPayloadE2E(sourceEphPriv, destEphPub, plaintext []byte) ([]byte, error) {
+func encryptTunnelPayloadE2E(sourceEphPriv, destEphPub, plaintext, aad []byte) ([]byte, error) {
 	shared, err := crypto.ComputeSharedSecret(sourceEphPriv, destEphPub)
 	if err != nil {
 		return nil, err
@@ -780,7 +1067,7 @@ func encryptTunnelPayloadE2E(sourceEphPriv, destEphPub, plaintext []byte) ([]byt
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ct, err := crypto.Encrypt(sendKey, nonce, plaintext, nil)
+	ct, err := crypto.Encrypt(sendKey, nonce, plaintext, aad)
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +1075,7 @@ func encryptTunnelPayloadE2E(sourceEphPriv, destEphPub, plaintext []byte) ([]byt
 }
 
 // decryptTunnelPayloadE2E расшифровывает payload на стороне получателя.
-func decryptTunnelPayloadE2E(destEphPriv, sourceEphPub, payload []byte) ([]byte, error) {
+func decryptTunnelPayloadE2E(destEphPriv, sourceEphPub, payload, aad []byte) ([]byte, error) {
 	shared, err := crypto.ComputeSharedSecret(destEphPriv, sourceEphPub)
 	if err != nil {
 		return nil, err
@@ -803,5 +1090,44 @@ func decryptTunnelPayloadE2E(destEphPriv, sourceEphPub, payload []byte) ([]byte,
 	}
 	nonce := payload[:crypto.NonceSize]
 	ct := payload[crypto.NonceSize:]
-	return crypto.Decrypt(recvKey, nonce, ct, nil)
+	return crypto.Decrypt(recvKey, nonce, ct, aad)
+}
+
+func (n *Node) markTunnelDegraded(id, source string) {
+	if n.tunnels.MarkDegraded(id) {
+		n.logger.Info("tunnel failure detected", "tunnel_id", id, "source", source)
+	}
+}
+
+func registerTranscript(reg protocol.TunnelRegister) ([]byte, error) {
+	reg.Signature = nil
+	reg.TTL = 0 // decremented at each hop
+	data, err := protocol.EncodePayload(reg)
+	return append([]byte("p2p-tunnel-register-v1\x00"), data...), err
+}
+
+func (n *Node) validTunnelPredecessor(ctx *rpc.ConnContext, source, dest routing.NodeID, relays []routing.NodeID) bool {
+	previous := source
+	for _, relay := range relays {
+		if relay == n.self.NodeID {
+			return matchesSession(ctx, previous)
+		}
+		previous = relay
+	}
+	return n.self.NodeID == dest && matchesSession(ctx, previous)
+}
+
+func tunnelDataAAD(data protocol.TunnelData) []byte {
+	// Encoding a struct of fixed JSON fields is unambiguous. TTL is mutable.
+	metadata := struct {
+		TunnelID, MessageID, Kind string
+		Seq                       uint64
+	}{data.TunnelID, data.MessageID, data.Kind, data.Seq}
+	bytes, _ := protocol.EncodePayload(metadata)
+	return append([]byte("p2p-tunnel-data-v1\x00"), bytes...)
+}
+
+func validTunnelAck(ack protocol.TunnelAck, data protocol.TunnelData) bool {
+	return ack.Received && ack.TunnelID == data.TunnelID &&
+		ack.MessageID == data.MessageID && ack.Seq == data.Seq
 }

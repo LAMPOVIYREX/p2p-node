@@ -8,7 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/LAMPOVIYREX/p2p-node/internal/identity"
 	"github.com/LAMPOVIYREX/p2p-node/internal/logging"
+	"github.com/LAMPOVIYREX/p2p-node/internal/session"
 )
 
 type Conn struct {
@@ -102,4 +104,23 @@ func (c *Conn) RemoteAddr() net.Addr { return c.nc.RemoteAddr() }
 func isTimeout(err error) bool {
 	var ne net.Error
 	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (c *Conn) AuthenticatedPeer() (identity.NodeID, bool) {
+	if secure, ok := c.nc.(*session.SecureConn); ok {
+		return secure.Session().PeerID, true
+	}
+	return identity.NodeID{}, false
+}
+
+// handshakeWrites measures bytes accepted by TCP during the AKE only.
+type handshakeWrites struct {
+	net.Conn
+	sent int
+}
+
+func (c *handshakeWrites) Write(buf []byte) (int, error) {
+	n, err := c.Conn.Write(buf)
+	c.sent += n
+	return n, err
 }

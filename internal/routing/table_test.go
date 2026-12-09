@@ -175,3 +175,30 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 	t.Fatal("condition not met within 2s")
 }
+
+func TestTableContactSnapshotsAreIndependent(t *testing.T) {
+	table := New(NodeID{}, 4, nil, nil)
+	contact := mkContact(t)
+	table.AddOrUpdate(contact)
+
+	snapshot := table.FindClosest(contact.NodeID, 1)[0]
+	oldPort := contact.Port
+	contact.Port++
+	table.AddOrUpdate(contact)
+	if snapshot.Port != oldPort {
+		t.Fatal("updating a contact changed an earlier snapshot")
+	}
+
+	contact.IdentityPublicKey[0] ^= 0xff
+	current := table.AllContacts()[0]
+	if err := current.Validate(); err != nil {
+		t.Fatalf("mutating the input key changed the stored contact: %v", err)
+	}
+
+	current.Port++
+	current.IdentityPublicKey[0] ^= 0xff
+	got := table.AllContacts()[0]
+	if got.Port != contact.Port || got.Validate() != nil {
+		t.Fatal("mutating a snapshot changed the stored contact")
+	}
+}

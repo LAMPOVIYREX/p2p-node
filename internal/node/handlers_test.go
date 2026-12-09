@@ -77,25 +77,16 @@ func TestT2_11_FindNodeSorting(t *testing.T) {
 	}
 
 	// Sender — 4-й контакт; он тоже попадёт в таблицу при обработке запроса.
-	sender := mkContact(t)
-
+	initiator := startTestNode(t, mkCfg(t))
+	sender := initiator.SelfContact()
 	req := protocol.FindNodeRequestPayload{
-		Sender:       contactToWire(sender),
+		Sender:       initiator.SelfContactWire(),
 		TargetNodeID: hex.EncodeToString(target[:]),
 	}
-	payload, err := protocol.EncodePayload(req)
+	resp, err := initiator.rpc.SendRequest(a.Addr().String(), protocol.MsgFindNodeRequest,
+		req, time.Second, a.Identity().NodeID)
 	if err != nil {
 		t.Fatal(err)
-	}
-	frame := &transport.Frame{
-		Version:   transport.ProtocolVersion,
-		Type:      protocol.MsgFindNodeRequest,
-		RequestID: [16]byte{1, 2, 3, 4},
-		Payload:   payload,
-	}
-	resp := a.HandleFindNode(nil, frame)
-	if resp == nil {
-		t.Fatal("nil response")
 	}
 	if resp.Type != protocol.MsgFindNodeResponse {
 		t.Fatalf("resp type = 0x%02x", resp.Type)
@@ -182,4 +173,36 @@ func TestT1_10_RequestIDCorrelation(t *testing.T) {
 		t.Fatalf("want ErrRPCTimeout, got %v", err)
 	}
 	t.Logf("correctly rejected response with foreign request_id: %v", err)
+}
+
+func TestAuthenticatedRPCRejectsForgedSender(t *testing.T) {
+	receiver := startTestNode(t, mkCfg(t))
+	sender := startTestNode(t, mkCfg(t))
+	claimed := startTestNode(t, mkCfg(t))
+	wire := claimed.SelfContactWire()
+	for _, tc := range []struct {
+		msg     uint8
+		payload any
+	}{
+		{protocol.MsgPing, protocol.PingPayload{Sender: wire}},
+		{protocol.MsgFindNodeRequest, protocol.FindNodeRequestPayload{Sender: wire, TargetNodeID: wire.NodeID}},
+		{protocol.MsgFindValueRequest, protocol.FindValueRequestPayload{Sender: wire}},
+		{protocol.MsgStoreRequest, protocol.StoreRequestPayload{Sender: wire}},
+		{protocol.MsgTunnelBuildRequest, protocol.TunnelBuildRequest{Sender: wire}},
+	} {
+		frame, err := sender.rpc.SendRequest(receiver.Addr().String(), tc.msg, tc.payload,
+			time.Second, receiver.Identity().NodeID)
+		if err == nil && tc.msg == protocol.MsgTunnelBuildRequest && frame.Type == protocol.MsgTunnelBuildResponse {
+			var rejected protocol.TunnelBuildResponse
+			if protocol.DecodePayload(frame.Payload, &rejected) == nil && !rejected.Accepted && rejected.Error == "bad_sender" {
+				continue
+			}
+		}
+		if err != nil || frame.Type != protocol.MsgError {
+			t.Fatalf("type %d: forged sender was not rejected: %v, %v", tc.msg, frame, err)
+		}
+	}
+	if containsID(receiver.TableSnapshot(), claimed.Identity().NodeID) {
+		t.Fatal("forged contact was installed")
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/LAMPOVIYREX/p2p-node/internal/crypto"
@@ -31,14 +32,25 @@ type Node struct {
 	storage          *dht.Storage
 	listenPort       int
 	stopRepublish    chan struct{}
+	stopRefresh      chan struct{}
+	refreshWG        sync.WaitGroup
 	stopTunnelHealth chan struct{}
+	stopOnce         sync.Once
 	tunnels          *tunnel.Manager
+	relayerProfiles  relayerProfiles
+	files            fileReceiver
+	// msgHistory — локальная история прикладной доставки (E5-5):
+	// исходящие подтверждения и входящие сообщения с дедупликацией.
+	msgHistory *tunnel.History
 
 	e2ePub  []byte
 	e2ePriv []byte
 }
 
 func New(cfg *Config, logger *slog.Logger) (*Node, error) {
+	if err := cfg.applyDefaults(); err != nil {
+		return nil, err
+	}
 	id, err := identity.LoadOrCreate(cfg.NodeStateDir)
 	if err != nil {
 		return nil, err
@@ -65,6 +77,7 @@ func New(cfg *Config, logger *slog.Logger) (*Node, error) {
 		id,
 	)
 
+	pool.SetSourceIP(net.ParseIP(cfg.ListenHost))
 	n := &Node{
 		cfg:     cfg,
 		self:    id,
@@ -88,13 +101,21 @@ func New(cfg *Config, logger *slog.Logger) (*Node, error) {
 		protocol.MsgTunnelData:         n.HandleTunnelData,
 		protocol.MsgTunnelRegister:     n.HandleTunnelRegister,
 	}, logging.WithComponent(logger, "rpc"))
-	n.tunnels = tunnel.NewManager(3, 5) // min=3, max=5 ретрансляторов
+	n.tunnels = tunnel.NewManager(cfg.MinRelays, cfg.MaxRelays)
+	n.files.config = cfg
+	n.msgHistory = tunnel.NewHistory()
 	pool.SetOnNewConn(n.handleOutgoingConn)
 	return n, nil
 }
 
 // E2EPublicKey возвращает X25519 публичный ключ узла для E2E-шифрования.
 func (n *Node) E2EPublicKey() []byte { return n.e2ePub }
+
+// MessageHistory возвращает локальную историю прикладной доставки (E5-5).
+func (n *Node) MessageHistory() *tunnel.History { return n.msgHistory }
+
+// TunnelManager возвращает менеджер туннелей узла.
+func (n *Node) TunnelManager() *tunnel.Manager { return n.tunnels }
 
 // Start открывает TCP-сервер и запускает accept-loop.
 // Возвращается после того, как сервер готов принимать соединения.
@@ -126,6 +147,9 @@ func (n *Node) Start() error {
 	go srv.Serve()
 	n.stopRepublish = make(chan struct{})
 	go n.republishLoop()
+	n.stopRefresh = make(chan struct{})
+	n.refreshWG.Add(1)
+	go n.refreshLoop()
 	n.stopTunnelHealth = make(chan struct{})
 	go n.tunnelHealthLoop()
 
@@ -133,7 +157,7 @@ func (n *Node) Start() error {
 }
 
 func (n *Node) republishLoop() {
-	ticker := time.NewTicker(2 * time.Minute) // для тестов и экспериментов
+	ticker := time.NewTicker(time.Duration(n.cfg.RepublishIntervalMs) * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -151,8 +175,9 @@ func (n *Node) republishOwnedRecords() {
 		// Если осталось меньше половины TTL — продлеваем и публикуем заново
 		now := uint64(time.Now().UnixMilli())
 		ttl := rec.ExpiresAt - rec.IssuedAt
-		if rec.ExpiresAt-now < ttl/2 {
-			newRec := dht.NewNodeRecord(n.self, rec.Addresses, rec.SequenceNumber+1, 5*time.Minute, rec.Alias)
+		if now >= rec.ExpiresAt || rec.ExpiresAt-now <= ttl/2 {
+			newRec := dht.NewNodeRecord(n.self, rec.Addresses, rec.SequenceNumber+1, n.cfg.RecordTTL(), rec.Alias)
+			newRec.E2EPubKey = rec.E2EPubKey
 			_ = newRec.Sign(n.self.Private)
 			_ = n.PutRecord(newRec)
 			n.logger.Info("republished record", "alias", rec.Alias)
@@ -181,7 +206,7 @@ func (n *Node) Run(ctx context.Context) error {
 	return nil
 }
 
-// Wait блокируется до отмены ctx, затем закрывает сервер.
+// Wait блокируется до отмены ctx, затем останавливает узел.
 func (n *Node) Wait(ctx context.Context) {
 	<-ctx.Done()
 	n.logger.Info("shutting down", "table_size", len(n.table.AllContacts()))
@@ -190,9 +215,10 @@ func (n *Node) Wait(ctx context.Context) {
 	} else {
 		n.logger.Debug("shutdown table saved", "path", path)
 	}
-	if n.server != nil {
-		_ = n.server.Close()
-	}
+	// Полная остановка: закрывает сервер, пул и фоновые контуры
+	// (republish, tunnelHealth), чтобы горущие проверки не оставались
+	// после завершения узла.
+	n.Stop()
 }
 
 // Addr возвращает реальный адрес слушающего сокета.
@@ -232,19 +258,28 @@ func (n *Node) SelfContactWire() protocol.ContactWire {
 // После Stop узел не принимает входящие соединения и не инициирует
 // новые исходящие. NodeID и state_dir сохраняются — при следующем
 // создании узла из того же каталога идентичность восстановится.
+// Stop закрывает TCP-сервер и все исходящие соединения, останавливает
+// фоновые контуры (republish, tunnelHealth). Идемпотентен: повторные
+// вызовы безопасны.
 func (n *Node) Stop() {
-	if n.stopRepublish != nil {
-		close(n.stopRepublish)
-	}
-	if n.stopTunnelHealth != nil {
-		close(n.stopTunnelHealth)
-	}
-	if n.server != nil {
-		_ = n.server.Close()
-	}
-	n.pool.CloseAll()
-	n.storage.Close()
-	n.logger.Debug("node stopped")
+	n.stopOnce.Do(func() {
+		if n.stopRepublish != nil {
+			close(n.stopRepublish)
+		}
+		if n.stopTunnelHealth != nil {
+			close(n.stopTunnelHealth)
+		}
+		if n.server != nil {
+			_ = n.server.Close()
+		}
+		if n.stopRefresh != nil {
+			close(n.stopRefresh)
+			n.refreshWG.Wait()
+		}
+		n.pool.CloseAll()
+		n.storage.Close()
+		n.logger.Debug("node stopped")
+	})
 }
 
 func (n *Node) handleIncomingConn(c *transport.Conn) {
@@ -258,7 +293,7 @@ func (n *Node) handleIncomingConn(c *transport.Conn) {
 			}
 			return
 		}
-		if n.rpc.Deliver(f) {
+		if n.rpc.DeliverFrom(c, f) {
 			continue
 		}
 		n.disp.Dispatch(&rpc.ConnContext{Conn: c}, f)
@@ -286,7 +321,7 @@ func (n *Node) handleOutgoingConn(c *transport.Conn) {
 			// Любая другая ошибка — разрыв TCP.
 			return
 		}
-		if n.rpc.Deliver(f) {
+		if n.rpc.DeliverFrom(c, f) {
 			continue
 		}
 		n.disp.Dispatch(&rpc.ConnContext{Conn: c}, f)
@@ -309,3 +344,5 @@ func (n *Node) Logger() *slog.Logger {
 func (n *Node) TableSnapshot() []*routing.Contact {
 	return n.table.AllContacts()
 }
+
+func (n *Node) RecordTTL() time.Duration { return n.cfg.RecordTTL() }

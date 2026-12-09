@@ -8,15 +8,18 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/LAMPOVIYREX/p2p-node/internal/identity"
 	"github.com/LAMPOVIYREX/p2p-node/internal/logging"
 	"github.com/LAMPOVIYREX/p2p-node/internal/protocol"
 	"github.com/LAMPOVIYREX/p2p-node/internal/transport"
 )
 
 var ErrRPCTimeout = errors.New("rpc timeout")
+var ErrUnexpectedPeer = errors.New("authenticated peer does not match expected NodeID")
 
 type pending struct {
-	ch chan *transport.Frame
+	connection *transport.Conn
+	ch         chan *transport.Frame
 }
 
 type Client struct {
@@ -39,7 +42,7 @@ func NewClient(pool *transport.Pool, logger *slog.Logger, version uint8) *Client
 	}
 }
 
-func (c *Client) SendRequest(addr string, msgType uint8, payload any, timeout time.Duration) (*transport.Frame, error) {
+func (c *Client) SendRequest(addr string, msgType uint8, payload any, timeout time.Duration, expected ...identity.NodeID) (*transport.Frame, error) {
 	plBytes, err := protocol.EncodePayload(payload)
 	if err != nil {
 		return nil, err
@@ -79,6 +82,14 @@ func (c *Client) SendRequest(addr string, msgType uint8, payload any, timeout ti
 		if err != nil {
 			return nil, err
 		}
+		if len(expected) > 0 {
+			if peer, ok := conn.AuthenticatedPeer(); !ok || peer != expected[0] {
+				return nil, ErrUnexpectedPeer
+			}
+		}
+		c.mu.Lock()
+		c.waiters[rid].connection = conn
+		c.mu.Unlock()
 		writeErr = conn.WriteFrame(f, 3*time.Second)
 		if writeErr == nil {
 			break
@@ -117,11 +128,19 @@ func (c *Client) SendRequest(addr string, msgType uint8, payload any, timeout ti
 }
 
 func (c *Client) Deliver(f *transport.Frame) bool {
+	return c.DeliverFrom(nil, f)
+}
+
+func (c *Client) DeliverFrom(conn *transport.Conn, f *transport.Frame) bool {
 	c.mu.Lock()
 	p, ok := c.waiters[f.RequestID]
+	matched := ok && p.connection == conn
 	c.mu.Unlock()
 	if !ok {
 		return false
+	}
+	if !matched {
+		return true
 	}
 	select {
 	case p.ch <- f:

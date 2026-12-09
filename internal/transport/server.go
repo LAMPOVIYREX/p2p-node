@@ -77,7 +77,9 @@ func (s *Server) Serve() {
 		go func(nc net.Conn) {
 			defer s.untrack(nc)
 
-			sess, peerID, err := session.ServerHandshake(nc, s.identity)
+			measured := &handshakeWrites{Conn: nc}
+			sess, peerID, err := session.ServerHandshake(measured, s.identity)
+			s.logger.Debug("handshake bytes sent", "size", measured.sent, "completed", err == nil)
 			if err != nil {
 				s.logger.Warn("handshake failed", "peer", peer, "err", err.Error())
 				_ = nc.Close()

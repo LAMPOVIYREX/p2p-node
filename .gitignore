@@ -1,6 +1,5 @@
 state/
 *.key
-identity.key
 bin/
 *.test
 *.out
@@ -12,3 +11,8 @@ __pycache__/
 .vscode/
 *.swp
 docs_do/
+/docs/PROGRESS.md
+/docs/DOKLAD.md
+/docs/ZASHCHITA.odp
+/-f
+/-w

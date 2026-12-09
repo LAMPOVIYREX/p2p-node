@@ -100,3 +100,16 @@ func TestDHTKey(t *testing.T) {
 		t.Fatal("DHTKey mismatch for alias (normalization failed)")
 	}
 }
+
+func TestRejectsSignedInvalidAddress(t *testing.T) {
+	id := mkTestIdentity(t)
+	for _, bad := range []string{"", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536", "bad host:9101"} {
+		record := NewNodeRecord(id, []string{bad}, 1, time.Minute, "")
+		if err := record.Sign(id.Private); err != nil {
+			t.Fatal(err)
+		}
+		if err := record.Validate(time.Now()); err != ErrBadAddress {
+			t.Fatalf("address %q: expected ErrBadAddress, got %v", bad, err)
+		}
+	}
+}
