@@ -1,0 +1,39 @@
+=== RUN   TestUnfinishedFrameDoesNotBlockOtherPeer
+    connection_isolation_test.go:37: baseline: 50/50 successful, median=502.807µs p95=591.435µs max=617.66µs
+    connection_isolation_test.go:53: unfinished frame: 50/50 successful, median=514.774µs p95=726.733µs max=744.232µs
+--- PASS: TestUnfinishedFrameDoesNotBlockOtherPeer (0.08s)
+=== RUN   TestUnfinishedFrameDoesNotBlockOtherPeer
+    connection_isolation_test.go:37: baseline: 50/50 successful, median=504.31µs p95=795.586µs max=821.782µs
+    connection_isolation_test.go:53: unfinished frame: 50/50 successful, median=496.382µs p95=620.115µs max=1.901375ms
+--- PASS: TestUnfinishedFrameDoesNotBlockOtherPeer (0.08s)
+=== RUN   TestUnfinishedFrameDoesNotBlockOtherPeer
+    connection_isolation_test.go:37: baseline: 50/50 successful, median=518.387µs p95=634.445µs max=673.516µs
+    connection_isolation_test.go:53: unfinished frame: 50/50 successful, median=548.639µs p95=665.483µs max=852.825µs
+--- PASS: TestUnfinishedFrameDoesNotBlockOtherPeer (0.08s)
+=== RUN   TestUnfinishedFrameDoesNotBlockOtherPeer
+    connection_isolation_test.go:37: baseline: 50/50 successful, median=533.322µs p95=659.011µs max=801.07µs
+    connection_isolation_test.go:53: unfinished frame: 50/50 successful, median=521.964µs p95=830.1µs max=1.440218ms
+--- PASS: TestUnfinishedFrameDoesNotBlockOtherPeer (0.08s)
+=== RUN   TestUnfinishedFrameDoesNotBlockOtherPeer
+    connection_isolation_test.go:37: baseline: 50/50 successful, median=403.19µs p95=569.978µs max=653.229µs
+    connection_isolation_test.go:53: unfinished frame: 50/50 successful, median=407.938µs p95=527.72µs max=583.57µs
+--- PASS: TestUnfinishedFrameDoesNotBlockOtherPeer (0.06s)
+PASS
+ok  	github.com/LAMPOVIYREX/p2p-node/internal/node	1.416s
+=== RUN   TestBucketAdmissionWithManyIdentities
+    admission_test.go:47: responsive incumbents retained: 4/4; admission attempts checked: 64
+--- PASS: TestBucketAdmissionWithManyIdentities (0.06s)
+=== RUN   TestBucketAdmissionWithManyIdentities
+    admission_test.go:47: responsive incumbents retained: 4/4; admission attempts checked: 64
+--- PASS: TestBucketAdmissionWithManyIdentities (0.08s)
+=== RUN   TestBucketAdmissionWithManyIdentities
+    admission_test.go:47: responsive incumbents retained: 4/4; admission attempts checked: 64
+--- PASS: TestBucketAdmissionWithManyIdentities (0.07s)
+=== RUN   TestBucketAdmissionWithManyIdentities
+    admission_test.go:47: responsive incumbents retained: 4/4; admission attempts checked: 64
+--- PASS: TestBucketAdmissionWithManyIdentities (0.07s)
+=== RUN   TestBucketAdmissionWithManyIdentities
+    admission_test.go:47: responsive incumbents retained: 4/4; admission attempts checked: 64
+--- PASS: TestBucketAdmissionWithManyIdentities (0.07s)
+PASS
+ok  	github.com/LAMPOVIYREX/p2p-node/internal/routing	1.360s

@@ -14,7 +14,7 @@
 | E1-4 / кадр | Выполнено | `transport.Encode`, `transport.Decode` | T/transport | — |
 | E1-5 / потоковый декодер | Выполнено | `transport.Decode`, `io.ReadFull` | T/transport/frame_test.go | — |
 | E1-6 / лимит и RPC | Выполнено | `Decode`, `rpc.Client.SendRequest` | T/transport и rpc | — |
-| E1-7 / обработка ошибок | Частично | `Decode`, `Dispatcher.Dispatch`, `Node.handleIncomingConn` | T/transport, node | Количественная проверка перегрузки одного соединения |
+| E1-7 / обработка ошибок | Частично | `Decode`, `Dispatcher.Dispatch`, `Node.handleIncomingConn` | T/transport, node и [пять повторов с незавершённым кадром](experiments/extra/checks.log) | 250/250 PING при зависшем соединении. Предел пропускной способности и массовая перегрузка не измерялись |
 | E1-8 / сравнение кодеков | Выполнено | `scripts/measure_sizes`, `protocol.EncodePayload` | experiments/final/codec-sizes.md и OTCHET_FINAL.md | Объём сравнивается на трёх одинаковых payload |
 | E2-1 / сохранение идентичности | Выполнено | `identity.LoadOrCreate` | T/identity, `TestE2_1_PeerRestart` | — |
 | E2-2 / связь ключа и NodeID | Выполнено | `identity.DeriveNodeID`, `Contact.Validate` | T/identity, routing | — |
@@ -64,7 +64,7 @@
 | E7-5 / ограниченный IP-underlay | Выполнено | `scripts/isolated_experiment.sh` | I/allowed.txt, denied.txt, restricted.nft | Одна пара блокируется для всех IPv4-пакетов, другая доступна |
 | E7-6 / netem | Выполнено | `scripts/isolated_experiment.sh` | experiments/final/netem, network/*/qdisc-after.txt | По пять прогонов baseline, delay, loss, combined |
 | E7-7 / профиль | Выполнено | `probeRelayer`, `orderRelayers` | H/сравнение, L/profiles | Подсеть измеряется. Отдельный эффект подсетей текущей выборкой не установлен |
-| E7-8 / защита Sybil и Eclipse | Частично | `Contact.Validate`, `Table.AddOrUpdate`, многоточечный bootstrap | D/модель угроз, L/multi-seed | Нет эксперимента с согласованной атакой или ротацией |
+| E7-8 / защита Sybil и Eclipse | Частично | `Contact.Validate`, `Table.AddOrUpdate`, многоточечный bootstrap | D/модель угроз, L/multi-seed и [локальная проверка заполненного bucket](experiments/extra/checks.log) | Во всех пяти повторах сохранены четыре живых контакта после 64 новых заявок. Захват нескольких bucket, независимые пути и ротация ключа не проверялись |
 | E8-1 / протокол эксперимента | Выполнено | `experiment.run` | D/методика, L/manifest | — |
 | E8-2 / метаданные | Выполнено | `source_info`, `experiment.run` | L/manifest.json | — |
 | E8-3 / объём серии | Выполнено для основной серии | `experiment.main`, `run_tunnel` | L/summary.json, H | Разные бинарники анализируются раздельно |
